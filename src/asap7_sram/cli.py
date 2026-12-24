@@ -3,9 +3,10 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, macro, render, tech
+from . import array, config, geom, macro, pex, render, tech
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
+from .pex import spice
 from .sim import margins, models, path
 from .verify import drc, lvs
 
@@ -127,6 +128,32 @@ def cmd_path(args) -> int:
     return int(not all(ok for ok, _ in results))
 
 
+def cmd_extract(args) -> int:
+    ly, cell = geom.new_layout(), BITCELLS[args.cell]
+    if args.what == "bitcell":
+        top = array.tile(ly, cell, 4, 4)
+    elif args.what == "array":
+        top = array.array(ly, cell, args.rows, args.cols)
+    elif args.what == "datapath":
+        top = macro.datapath(ly, cell, args.rows, args.cols)
+    else:
+        top = load_block(args.what).build(ly, args.cols)
+    results = {level: pex.extract(ly, top, pex.process(level)) for level in pex.LEVELS}
+    e = results["nominal"]
+    print(f"{top.name}: {len(e.devices)} transistors, {len(e.resistors)} resistors, {len(e.caps)} capacitors")
+    print(f"  {'net':10}{'fF (low, nominal, high)':>26}{'ohm, end to end':>26}   largest couplings, fF")
+    for net in e.pins:
+        c = " ".join(f"{x.total(net):7.3f}" for x in results.values())
+        r = " ".join(f"{x.span(net):7.0f}" for x in results.values()) if net not in ("VDD", "VSS") else "-"
+        most = sorted(e.couplings(net).items(), key=lambda kv: -kv[1])[:3]
+        print(f"  {net:10}{c:>26}{r:>26}   {', '.join(f'{n} {v:.3f}' for n, v in most)}")
+    out = config.BUILD / f"{top.name}.pex.sp"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(spice.subckt(e) + "\n")
+    print(f"  wrote {out} with the nominal values")
+    return 0
+
+
 def cmd_fetch_models(args) -> int:
     print(models.fetch())
     print(models.osdi())
@@ -155,6 +182,7 @@ def main(argv=None) -> int:
                            ("datapath", cmd_datapath, "build an array with all its circuits, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("path", cmd_path, "simulate a read and a write through all circuits"),
+                           ("extract", cmd_extract, "extract wire and contact resistance and capacitance"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
                            ("fetch-models", cmd_fetch_models, "download and compile BSIM-CMG")):
         p = sub.add_parser(name, help=text)
@@ -162,6 +190,11 @@ def main(argv=None) -> int:
         if fn is cmd_block:
             p.add_argument("name", choices=list(BLOCKS))
             p.add_argument("--units", type=int, default=8, help="rows or columns")
+        elif fn is cmd_extract:
+            p.add_argument("what", choices=["bitcell", "array", "datapath", *BLOCKS])
+            p.add_argument("--cell", choices=sorted(BITCELLS), default="111")
+            p.add_argument("--rows", type=int, default=16)
+            p.add_argument("--cols", type=int, default=8, help="columns; rows for the wordline driver")
         elif fn is not cmd_fetch_models:
             p.add_argument("--cell", choices=sorted(BITCELLS), default="111")
         if fn in (cmd_bitcell, cmd_array):
