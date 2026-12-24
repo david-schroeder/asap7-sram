@@ -12,8 +12,7 @@ CELL = BITCELLS["111"]
 
 
 def matches(ly, top, bitcell, rows, cols, dummies):
-    ref = lvs.reference(top.name, *reference_devices(bitcell, rows, cols, dummies, dummies), bulk=True)
-    return lvs.compare(lvs.extract(ly, top, bulk=True), ref).match
+    return lvs.check(ly, top, *reference_devices(bitcell, rows, cols, dummies, dummies)).match
 
 
 @pytest.mark.parametrize("rows,cols,dummies", [(2, 2, 0), (4, 2, 1), (16, 8, 1), (4, 4, 2)])
@@ -45,6 +44,19 @@ def test_broken_array_fails_lvs(small, layer, rects):
     # the same copy with nothing removed must match, or the second check would prove nothing
     assert matches(*without(*small, layer), CELL, 4, 2, 1)
     assert not matches(*without(*small, layer, *rects), CELL, 4, 2, 1)
+
+
+def test_ground_joined_only_by_the_substrate_fails_lvs():
+    """Without dummy rows nothing but the M3 straps joins the ground rails in metal. Comparing with the
+    substrate alone would not notice when they are cut."""
+    ly = geom.new_layout()
+    top = array.array(ly, CELL, 4, 4, 0)
+    cuts = [(10, 460, 60, 500), (696, 460, 746, 500)]
+    assert matches(*without(ly, top, "m3"), CELL, 4, 4, 0)
+    assert not matches(*without(ly, top, "m3", *cuts), CELL, 4, 4, 0)
+    ly, cut = without(ly, top, "m3", *cuts)
+    ref = lvs.reference(cut.name, *reference_devices(CELL, 4, 4), bulk=True)
+    assert lvs.compare(lvs.extract(ly, cut, bulk=True), ref).match
 
 
 @needs_klayout

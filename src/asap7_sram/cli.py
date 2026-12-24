@@ -52,9 +52,8 @@ def cmd_array(args) -> int:
 
     markers = drc.run(gds)
     print(f"DRC, whole array: {drc.summary(markers)}")
-    ref = reference_devices(cell, args.rows, args.cols, args.dummies, args.dummies)
-    res = lvs.compare(lvs.extract(ly, top, bulk=True), lvs.reference(top.name, *ref, bulk=True))
-    print(f"LVS with wells and substrate: {'match' if res.match else 'MISMATCH'}")
+    res = lvs.check(ly, top, *reference_devices(cell, args.rows, args.cols, args.dummies, args.dummies))
+    print(f"LVS, wells and substrate included: {'match' if res.match else 'MISMATCH'}")
     for line in res.log[:20]:
         print(f"  {line}")
     return int(bool(markers) or not res.match)
@@ -69,9 +68,8 @@ def cmd_block(args) -> int:
     print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um\n  wrote {gds}")
     markers = drc.run(gds)
     print(f"DRC, whole block: {drc.summary(markers)}")
-    ref = lvs.reference(top.name, *periphery.reference_devices(block, args.units), bulk=True)
-    res = lvs.compare(lvs.extract(ly, top, bulk=True), ref)
-    print(f"LVS with wells and substrate: {'match' if res.match else 'MISMATCH'}")
+    res = lvs.check(ly, top, *periphery.reference_devices(block, args.units))
+    print(f"LVS, wells and substrate included: {'match' if res.match else 'MISMATCH'}")
     for line in res.log[:20]:
         print(f"  {line}")
     return int(bool(markers) or not res.match)

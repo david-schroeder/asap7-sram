@@ -28,8 +28,7 @@ def test_drc_clean(block, units, tmp_path):
 def test_lvs_matches(block, units):
     ly = geom.new_layout()
     top = block.build(ly, units)
-    ref = lvs.reference(top.name, *periphery.reference_devices(block, units), bulk=True)
-    res = lvs.compare(lvs.extract(ly, top, bulk=True), ref)
+    res = lvs.check(ly, top, *periphery.reference_devices(block, units))
     assert res.match, res.log[:20]
 
 
@@ -48,7 +47,7 @@ def test_edge_pins_are_where_the_neighbour_expects_them(block, units):
     for metal, x, y, net in ours:
         top.shapes(ly.layer(tech.LAYERS[metal][0], tech.LABEL_DATATYPE)).insert(
             kdb.Text(net, kdb.Trans(kdb.Vector(geom.dbu(x), geom.dbu(y)))))
-    res = lvs.compare(lvs.extract(ly, top, bulk=True), lvs.reference(top.name, devices, pins, bulk=True))
+    res = lvs.check(ly, top, devices, pins)
     assert res.match, res.log[:20]
 
 

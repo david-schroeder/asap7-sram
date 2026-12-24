@@ -133,6 +133,18 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = (),
     return l2n.netlist().dup()
 
 
+def check(layout: kdb.Layout, top: kdb.Cell, devices: Iterable[Mos], pins: Iterable[str]) -> Result:
+    """Full LVS of a finished block: metal alone first, then with wells and substrate. In the second
+    comparison supply rails also count as joined if only the substrate or a well connects them."""
+    devices, pins = list(devices), list(pins)
+    for bulk in (False, True):
+        res = compare(extract(layout, top, bulk=bulk), reference(top.name, devices, pins, bulk=bulk))
+        if not res.match:
+            res.log.insert(0, "with wells and substrate:" if bulk else "metal alone:")
+            break
+    return res
+
+
 def reference(name: str, devices: Iterable[Mos], pins: Iterable[str], bulk: bool = False) -> kdb.Netlist:
     nl = kdb.Netlist()
     classes = {}
