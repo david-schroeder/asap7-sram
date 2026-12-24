@@ -68,7 +68,9 @@ def test_damage_fails_lvs(one_bit, layer, rects):
 @needs_klayout
 def test_missing_taps_fail_latchup_rule(one_bit, tmp_path):
     for rects, expected in (((), set()), (((310, -41, 340, 905),), {"ACTIVE.LUP.1"})):
-        gds = geom.write_gds(*without(*one_bit, "active", *rects), tmp_path / "taps.gds")
+        # their contacts go too, because SDT may not lie outside ACTIVE
+        bare = without(*without(*one_bit, "active", *rects), "sdt", *rects)
+        gds = geom.write_gds(*bare, tmp_path / "taps.gds")
         assert {m.rule for m in drc.run(gds)} == expected
 
 

@@ -52,8 +52,9 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 ## Limits of the checks
 
 - `decks/asap7.drc` is a corrected copy of the OpenROAD-flow-scripts deck; the changes are listed at its
-  top. `tests/test_deck.py` shows that it catches violations of 63 rules on the layers drawn so far. It does
-  not cover the whole design rule manual, and it is not the official Calibre deck.
+  top. Up to M4 it has been audited against the design rule manual, and `tests/test_deck.py` and
+  `tests/test_deck_logic.py` break 204 rules on purpose to show that it notices. M5 and above are not audited,
+  and it is not the official Calibre deck.
 - The standard cells are compared without wells, because they contain no taps. For 21 of
   the 273 with netlists, layout and netlist differ inside the PDK itself: 20 order the transistors or inputs
   of a series stack differently, and one spells two pin names differently.

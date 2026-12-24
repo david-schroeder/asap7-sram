@@ -23,7 +23,8 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
   looks too good, read the manual and damage the layout to see whether the deck notices.
 - Every new cell gets a DRC test, an LVS test, and tests that a damaged version fails. Check the undamaged
   copy the same way in the same test, or the failure may come from the copying.
-- A layout that uses a new layer or rule needs a case for it in `tests/test_deck.py`.
+- A layout that uses a new layer or rule needs a case for it in `tests/test_deck.py`
+  (inside the SRAM marker) or `tests/test_deck_logic.py` (outside it).
 - DRC runs flat. In KLayout's deep mode, markers come back in leaf-cell coordinates.
 - `PENDING_RULES` in `cli.py` lists rules that are knowingly open. Do not add to it to make a test pass.
 
