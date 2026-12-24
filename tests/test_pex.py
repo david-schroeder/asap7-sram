@@ -2,6 +2,7 @@
 import re
 import shutil
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
 import klayout.db as kdb
@@ -11,7 +12,8 @@ from conftest import needs_pdk, needs_sim, without
 from asap7_sram import array, config, geom, macro, pex
 from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
-from asap7_sram.pex.process import EPS0, EPS_METAL, Z, per_um
+from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
+from asap7_sram.pex.values import measure, values
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
 
@@ -255,3 +257,17 @@ def test_netlist_runs_in_ngspice(sense):
         circuit += f"x{i} a{i} b{i} sae vdd vdd 0 amp\n.ic v(a{i})={a} v(b{i})={b}\n"
     last = ngspice.run(circuit, {"tran": ("tran 0.5p 120p", ["v(a0)", "v(b0)", "v(a1)", "v(b1)"])})["tran"][-1]
     assert last[1] < 0.07 and last[2] > 0.63 and last[3] > 0.63 and last[4] < 0.07
+
+
+@pytest.fixture(scope="module")
+def measured():
+    with ProcessPoolExecutor(len(LEVELS)) as pool:
+        return dict(zip(LEVELS, pool.map(measure, LEVELS)))
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_the_constants_for_simulations_are_up_to_date(measured, level):
+    """If this fails after a change to a cell or to process.py, see pex/values.py."""
+    assert measured[level] == pytest.approx(values(level), rel=2e-3, abs=1e-5)
+    other = LEVELS[LEVELS.index(level) - 1]
+    assert measured[level] != pytest.approx(values(other), rel=2e-3, abs=1e-5)

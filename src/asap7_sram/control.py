@@ -49,6 +49,61 @@ def library() -> dict[str, Circuit]:
 
 
 @cache
+def _xact() -> dict[str, tuple[list[str], list[str]]]:
+    """(pins, lines) of every subcircuit in the PDK's extraction of the RVT library with Calibre xACT 3D."""
+    file = config.STDCELL / "CDL" / "xAct3D_extracted" / "asap7sc7p5t_28_R.sp"
+    out = {}
+    for block in re.sub(r"\n\+", " ", file.read_text()).split("\n.subckt ")[1:]:
+        head, *lines = block.split("\n.ends", 1)[0].splitlines()
+        name, *pins = head.split()
+        out[name] = pins, [ln for ln in lines if ln and ln[0] not in "*."]
+    return out
+
+
+@cache
+def extracted_cell(name: str, short: float = float("inf")) -> str:
+    """A cell of `library` as ngspice subcircuit with all of its capacitance from the PDK's extraction. That
+    doubles the delay of an AND2x2. Resistors up to `short` ohm are left out; all of them together are worth
+    1 % of the delay of an AND2x2 and 5 % of that of an INVx5."""
+    pins, lines = _xact()[name + _SUFFIX]
+    devices, resistors, caps = [], [], []
+    for line in lines:
+        kind, *words = line.split()
+        if kind[0] == "M":
+            devices.append((words[:3], words[4].lower(), re.search(r"nfin=(\d+)", line.lower())[1]))
+        elif kind.startswith("cc_"):
+            caps.append((*words[:2], float(words[2][:-1])))
+        else:  # the wires of one net
+            formal, inner = _xact()[words.pop()]
+            nets = dict(zip(formal, words, strict=True))
+            for part in inner:
+                r, a, b, value = part.split()[:4]
+                a, b = (nets.get(n, f"{kind}_{n}") for n in (a, b))
+                (resistors if r[0] == "r" else caps).append((a, b, float(value.rstrip("f"))))
+    same = {"vss": "VSS"}
+
+    def node(n: str) -> str:
+        while n in same:
+            n = same[n]
+        return n
+
+    for a, b, ohm in resistors:
+        a, b = sorted((node(a), node(b)), key=lambda n: n in pins)
+        if ohm <= short and a != b and a not in pins:
+            same[a] = b
+    total: Counter = Counter()
+    for a, b, fF in caps:
+        total[tuple(sorted((node(a), node(b))))] += fF
+    out = [f".subckt {name}{_SUFFIX} {' '.join(library()[name].pins)}"]
+    out += [f"N{i} {' '.join(map(node, dgs))} {'VSS' if model[0] == 'n' else 'VDD'} 0 {model} l=20n nfin={nfin}"
+            for i, (dgs, model, nfin) in enumerate(devices)]
+    out += [f"R{i} {node(a)} {node(b)} {max(ohm, 0.01):.4g}" for i, (a, b, ohm) in enumerate(resistors)
+            if node(a) != node(b)]
+    out += [f"C{i} {a} {b} {fF:.4g}f" for i, ((a, b), fF) in enumerate(total.items()) if a != b]
+    return "\n".join([*out, ".ends"]).replace("%", "_").replace("@", "_")
+
+
+@cache
 def widths() -> dict[str, float]:
     """Width of every RVT cell in nm. All are 270 nm tall."""
     text = (config.STDCELL / "LEF" / "asap7sc7p5t_28_R_1x_220121a.lef").read_text()
@@ -113,8 +168,16 @@ class Netlist:
         return "\n".join([*lines, f".ends {self.name}"])
 
 
-def spice_cells(*netlists: Netlist) -> str:
-    return "\n".join(library()[c].spice() for c in sorted({c for n in netlists for c in n.cells()}))
+def spice_cells(*netlists: Netlist, extracted: bool = True) -> str:
+    """Subcircuits of all cells in the netlists, as transistors with or without the capacitance around them."""
+    return "\n".join(extracted_cell(c) if extracted else library()[c].spice()
+                     for c in sorted({c for n in netlists for c in n.cells()}))
+
+
+def state_net(cell: str, extracted: bool = True) -> str:
+    """The net inside a flip-flop that drives QN, by its name in the subcircuit."""
+    text = extracted_cell(cell) if extracted else library()[cell].spice()
+    return next(w[2] for w in map(str.split, text.splitlines()) if w[0][0] == "N" and "QN" in (w[1], w[3]))
 
 
 @dataclass(frozen=True)

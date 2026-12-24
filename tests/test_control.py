@@ -14,7 +14,7 @@ from asap7_sram.sim import access, models
 from asap7_sram.sim.access import Op
 
 ROWS = (4, 8, 16, 32, 64)
-CYCLE = {"TT": 185, "SS": 215, "FF": 165}  # ps, the shortest that work, in steps of 5 ps
+CYCLE = {"TT": 350, "SS": 430, "FF": 295}  # ps, the shortest that work, in steps of 5 ps
 
 # Column 3 of the first and of the last row. Only bits 0 and 7 are modelled. The amplifier's offset is against
 # both of ONE's bits, and against none of OTHER's.
@@ -81,6 +81,19 @@ def test_every_net_has_one_driver(rows):
 
 
 @needs_pdk
+def test_extracted_cells_have_the_transistors_of_the_schematic():
+    def fins(text):
+        found = Counter()
+        for w in (line.lower().split() for line in text.splitlines() if line[0] == "N"):
+            found[w[6]] += int(w[-1].removeprefix("nfin="))
+        return found
+
+    library = control.library()
+    assert all(fins(control.extracted_cell(c)) == fins(library[c].spice()) for c in library)
+    assert fins(control.extracted_cell("INVx1")) != fins(library["INVx2"].spice())
+
+
+@needs_pdk
 def test_cells_stay_within_the_area_budget():
     n, b = control.control(16), control.bit_slice()
     assert sum(n.width(p) for p in ("registers", "timing", "rows", "columns")) == n.width() <= 29_500
@@ -92,7 +105,7 @@ def test_cells_stay_within_the_area_budget():
 
 def run(jobs: dict) -> dict:
     models.osdi()
-    with ThreadPoolExecutor(9) as pool:
+    with ThreadPoolExecutor(8) as pool:
         return dict(zip(jobs, pool.map(lambda job: job(), jobs.values())))
 
 
@@ -122,7 +135,7 @@ def accesses():
 
 @pytest.fixture(scope="module")
 def variants():
-    def short(cycle=250, corner="TT", rows=16, timing=None, **more):
+    def short(cycle=450, corner="TT", rows=16, timing=None, **more):
         logic = control.control(rows, timing) if timing else None
         ops = [replace(op, addr=op.addr + 4 * (rows - 16)) if op.addr == NEAR else op for op in SHORT]
         memory = {op.addr: MEMORY[FAR if op.addr == FAR else NEAR] for op in ops}
@@ -130,7 +143,7 @@ def variants():
 
     return run({
         "good": short(),
-        "slow clock": short(500, "SS", flip=True),
+        "slow clock": short(600, "SS", flip=True),
         "chain too short": short(timing=Timing(sense=("AND2x2",) * 3)),
         "no delay before SAE": short(timing=Timing(amplify=())),
         "write mux late": short(corner="SS", logic=with_late_write(2)),
@@ -138,13 +151,13 @@ def variants():
         "no delay before the precharge": short(timing=Timing(hold=())),
         "weak precharge driver": short(logic=with_cell("PCHB", "BUFx2")),
         "late inputs": short(setup=-20.0),
-        "64 rows": short(350, "SS", 64),
+        "64 rows": short(600, "SS", 64),
     })
 
 
 @pytest.fixture(scope="module")
 def too_fast():
-    return run({c: lambda c=c: access.simulate(SHORT, c, CYCLE[c] - 5, memory=dict(MEMORY)) for c in CYCLE})
+    return run({c: lambda c=c: access.simulate(SEQUENCE, c, CYCLE[c] - 5, memory=dict(MEMORY)) for c in CYCLE})
 
 
 @pytest.fixture(scope="module")
@@ -163,7 +176,7 @@ def test_accesses(accesses, corner):
     assert r.ok, r
     # Reads and writes show the old word, as in FakeRAM. With ce low the output stays.
     assert [c.output for c in r.cycles] == [OTHER, ONE, ONE, ONE, OTHER, OTHER, ONE]
-    assert all(c.delay is None or c.delay < 230 for c in r.cycles)
+    assert all(c.delay is None or c.delay < 430 for c in r.cycles)
     assert min(c.split for c in r.cycles if c.split is not None) > 100
     assert min(r.margins.values()) > 5, r.margins
 
@@ -223,6 +236,8 @@ def test_the_timing_does_not_fit_64_rows(variants):
 @needs_sim
 @needs_pdk
 @each
-def test_inputs_need_less_than_fakeram_asks(inputs, corner):
+def test_input_times(inputs, corner):
+    # FakeRAM asks 50 ps for both. At SS wd_in has to be held longer than that.
+    limits = {"addr_in, we_in": (20, 25), "ce_in": (40, 30), "wd_in": (0, 55)}
     for name, (setup, hold) in inputs[corner].items():
-        assert setup <= 15 and hold <= 25 and setup + hold > 0, (name, setup, hold)
+        assert setup <= limits[name][0] and hold <= limits[name][1] and setup + hold > 0, (name, setup, hold)

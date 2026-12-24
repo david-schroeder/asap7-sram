@@ -6,33 +6,34 @@ What is modelled
     other bits only load the wordlines, control lines and clock with their gates.
   * Two rows of real cells: the first, at the far end of the bitlines, and the last, next to the column
     circuits. The off pass-gates of the other rows are lumped into transistors along the bitlines.
-  * Metal lengths measured on the drawn data path, see `drawn_wires`, with resistance and capacitance per
-    length from path.WIRES. Bit 0 and the last row are nearest to the control logic.
+  * Resistance and capacitance of all lines and circuits of the data path as in path.py, from pex/values.py.
+    Bit 0 and the last row are nearest to the control logic.
+  * The capacitance inside the control logic's cells, from the PDK's own extraction, except at level "low".
   * An offset of path.OFFSET in every sense amplifier. It is against a 1 in even bits and against a 0 in odd
     ones, or the other way round with flip=True.
 
 What is not
   * The control logic has no layout, so its wires are guesses: LOCAL, TO_LINES and TO_DATA.
-  * No contact, via or gate resistance, no coupling between wires, no mismatch besides the offset.
+  * No coupling between lines that switch, no resistance inside the control logic's cells, no mismatch
+    besides the offset.
 """
 import bisect
-from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cache
 
-import klayout.db as kdb
-
-from .. import control, geom, macro, tech
-from ..cells import BITCELLS
-from ..circuits import (MUX, PRECHARGE, READ_MUX, SENSE_AMP, WL_DRIVER, WRITE_DRIVER, WRITE_MUX,
-                        bitcell)
-from ..verify import lvs
+from .. import control, macro
+from ..circuits import MUX, SENSE_AMP
+from ..pex.process import per_um, process
+from ..pex.values import values
 from . import ngspice, path
 
-# Wires of the control logic, in um. Guesses until it has a layout.
-LOCAL = 1.0  # M2 on every net between two of its cells
-TO_LINES = 1.5  # M3 from the control logic to the end of each line that runs into the blocks
-TO_DATA = 1.5  # M3 from the clock buffer to the first data register
+# Wires of the control logic, in um, all 18 nm wide on M2 or M3. Guesses until it has a layout.
+LOCAL = 1.0  # every net between two of its cells
+TO_LINES = 1.5  # from the control logic to the end of each line that runs into the blocks
+TO_DATA = 1.5  # from the clock buffer to the first data register
+BIT = MUX * 0.216  # the clock's way past one bit
+# fF per um by level: an average signal wire in the ASAP7 platform of OpenROAD-flow-scripts (setRC.tcl), times
+# what process.py makes of the same capacitance tables
+ROUTED = {"low": 0.121, "nominal": 0.139, "high": 0.173}
 
 RD_LOAD = 5.0  # fF on every output
 TAIL = 100.0  # ps after the last cycle, so that its access can end
@@ -41,29 +42,6 @@ SETUP, HOLD = 50.0, 50.0  # ps that inputs are valid before and after the clock 
 START = 100.0  # ps before the first clock edge
 KEPT = 60.0  # ps after the next clock edge at which an output is checked; the next access changes it later
 THRESHOLD = 0.2  # V of gate drive at which a transistor counts as turning on
-
-
-@cache
-def drawn_wires(rows: int, cols: int) -> dict[str, dict[str, float]]:
-    """um of each metal on every labelled net of the drawn data path."""
-    ly = geom.new_layout()
-    ly, top = lvs.flat_copy(ly, macro.datapath(ly, BITCELLS["111"], rows, cols))
-    l2n = kdb.LayoutToNetlist(kdb.RecursiveShapeIterator(ly, top, []))
-    stack = ("m1", "v1", "m2", "v2", "m3", "v3", "m4")
-    layer = {n: l2n.make_layer(ly.layer(*tech.LAYERS[n]), n) for n in stack}
-    for n in stack:
-        l2n.connect(layer[n])
-    for a, b in zip(stack, stack[1:]):
-        l2n.connect(layer[a], layer[b])
-    for m in stack[::2]:
-        l2n.connect(layer[m], l2n.make_text_layer(ly.layer(tech.LAYERS[m][0], tech.LABEL_DATATYPE), f"{m}_text"))
-    l2n.extract_netlist()
-    out = {}
-    for net in next(iter(l2n.netlist().each_circuit_top_down())).each_net():
-        area = {m: l2n.shapes_of_net(net, layer[m], True).merged().area() * ly.dbu ** 2 for m in stack[::2]}
-        for name in filter(None, net.name.split(",")):
-            out[name] = {m: a / (0.024 if m == "m4" else 0.018) for m, a in area.items() if a}
-    return out
 
 
 @dataclass(frozen=True)
@@ -116,8 +94,8 @@ RULES = {
 
 
 class _Deck:
-    def __init__(self, vdd: float):
-        self.lines, self.vdd, self.count = [f"vdd vdd 0 {vdd}", "vss vss 0 0"], vdd, 0
+    def __init__(self, vdd: float, level: str):
+        self.lines, self.vdd, self.level, self.count = [f"vdd vdd 0 {vdd}", "vss vss 0 0", ".option klu"], vdd, level, 0
 
     def add(self, *lines: str) -> None:
         self.lines += lines
@@ -131,18 +109,18 @@ class _Deck:
         self.add(f"{name} {' '.join(nets)} vdd vss {circuit}")
         return name
 
-    def wire(self, a: str, b: str, metal: dict[str, float], along: Iterable[str], share: float = 1.0) -> None:
-        """Pi segment with `share` of a net's metal. Only the layers in `along` are in series."""
-        r = share * sum(path.WIRES[m][0] * metal.get(m, 0) for m in along)
-        c = share * sum(path.WIRES[m][1] * um for m, um in metal.items())
-        i = self.name()
-        self.add(f"rw{i} {a} {b} {max(r, 0.01):.6g}", f"cw{i}a {a} 0 {c / 2:.6g}f", f"cw{i}b {b} 0 {c / 2:.6g}f")
+    def wire(self, a: str, b: str, ohm: float, fF: float) -> None:
+        self.add(path.pi(f"w{self.name()}", a, b, max(ohm, 0.01), fF))
 
-    def ladder(self, source: str, name: str, metal: dict[str, float], along: Iterable[str], count: int) -> None:
-        """Line from `source` past the nodes name_0 .. name_{count - 1}, which are evenly spaced."""
+    def routed(self, a: str, b: str, um: float) -> None:
+        """One of the control logic's wires."""
+        self.wire(a, b, um * per_um(process(self.level).m123, 18), um * ROUTED[self.level])
+
+    def ladder(self, source: str, name: str, count: int, ohm: float, fF: float) -> None:
+        """Line from `source` past the nodes name_0 .. name_{count - 1}, with `ohm` and `fF` between two."""
         nodes = [source, *(f"{name}_{i}" for i in range(count))]
-        for i, (a, b) in enumerate(zip(nodes, nodes[1:])):
-            self.wire(a, b, metal, along, 1 / count)
+        for a, b in zip(nodes, nodes[1:]):
+            self.wire(a, b, ohm, fF)
 
     def source(self, name: str, points: list[tuple[float, float]]) -> None:
         self.add(f"v{name} {name} 0 pwl({' '.join(f'{t:.6g}p {self.vdd * v:.6g}' for t, v in points)})")
@@ -161,41 +139,44 @@ def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
              memory: dict[int, int], flip: bool) -> None:
-    n_bits, wires = cols // MUX, drawn_wires(rows, cols)
-    bit_slice = control.bit_slice()
-    local = path.WIRES["m2"][1] * LOCAL
-    d.add(*(c.spice() for c in (WL_DRIVER, PRECHARGE, READ_MUX, WRITE_MUX, WRITE_DRIVER, SENSE_AMP, bitcell())),
-          *(path._sense_amp(path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
-          control.spice_cells(logic, bit_slice), logic.spice(local), bit_slice.spice(local))
+    n_bits, v, extracted = cols // MUX, values(d.level), d.level != "low"
+    bit_slice, local = control.bit_slice(), ROUTED[d.level] * LOCAL
+    d.add(path.block_spice(d.level), path.cell_spice(d.level),
+          *(path.amp_spice(d.level, path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
+          SENSE_AMP.spice(), control.spice_cells(logic, bit_slice, extracted=extracted),
+          logic.spice(local), bit_slice.spice(local))
 
     # --- control logic and its lines ---------------------------------------------------------
     outputs = [p for p in logic.pins if p.isupper()]
     d.add(f"xcontrol {' '.join(f'c_{p}' if p in outputs else p for p in logic.pins)} vdd vss control")
     for g in logic.gates:  # start with ACT low, whatever the flip-flops do on their own
         if g.cell.startswith("DFF"):
-            d.add(f".ic v(xcontrol.x{g.name}.SH)=0")
-    to_lines, to_data = {"m3": TO_LINES}, {"m3": TO_DATA}
+            d.add(f".ic v(xcontrol.x{g.name}.{control.state_net(g.cell, extracted)})=0")
     for p in outputs:
-        d.wire(f"c_{p}", p, to_lines, ("m3",))
-        if p[:2] in ("XA", "XB"):
-            d.ladder(p, p, wires[p], ("m2",), rows)
+        d.routed(f"c_{p}", p, TO_LINES)
+        kind = p.rstrip("0123456789").lower()
+        d.add(f"cend{p} {p} 0 {v[f'{kind}_end']}f")
+        if kind in ("xa", "xb"):
+            d.ladder(p, p, rows, v["bl_ohm"], v[kind])
         else:
-            d.ladder(p, p, wires[p], ("m3",) if p in ("SAE", "SPCB") else ("m1",), n_bits)
-    d.wire("ck", "ckd", to_data, ("m3",))
-    d.ladder("ckd", "ck", {"m3": cols * path.COL}, ("m3",), n_bits)
+            d.ladder(p, p, n_bits, MUX * v["wl_ohm"], v[kind])
+    d.routed("ck", "ckd", TO_DATA)
+    d.ladder("ckd", "ck", n_bits, BIT * per_um(process(d.level).m123, 18), BIT * ROUTED[d.level])
 
     # --- rows. XA and XB arrive from the last row's side ---------------------------------------
     real = (0, rows - 1)
     a, _ = macro.predecode(rows)
+    wordline = v["wl"] - 2 * v["q_wl"] - 2 * v["bl_wl"]  # full cells bring the rest
     for r in range(rows):
         near = rows - 1 - r
-        d.x("wl_driver", f"XA{r % a}_{near}", f"XB{r // a}_{near}", f"wl{r}")
+        xa, xb = f"XA{r % a}_{near}", f"XB{r // a}_{near}"
+        d.x("wl_driver", xa, xb, f"wl{r}")
+        d.add(f"cxa{r} {xa} 0 {v['xa_load']}f", f"cxb{r} {xb} 0 {v['xb_load']}f")
         if r in real:
-            d.ladder(f"wl{r}", f"wl{r}", wires[f"WL{r}"], ("m1",), n_bits)
-            for end, bit in enumerate((0, n_bits - 1)):
-                d.x("bitcell", "vdd", "vdd", f"wl{r}_{bit}", f"qd{r}_{end}", f"qbd{r}_{end}")
+            d.wire(f"wl{r}", f"wl{r}_in", v["wl_lead_ohm"], v["wl_end"] + 2 * v["wl"])  # with both dummy cells
+            d.ladder(f"wl{r}_in", f"wl{r}", n_bits, MUX * v["wl_ohm"], MUX * wordline)
         else:
-            d.wire(f"wl{r}", f"wl{r}_0", wires[f"WL{r}"], ("m1",))
+            d.wire(f"wl{r}", f"wl{r}_0", v["wl_lead_ohm"], v["wl_end"] + (cols + 2) * v["wl"])
 
     for b in range(n_bits):
         d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"D{b}", f"rdl{b}", f"rdlb{b}", f"rd{b}")
@@ -217,23 +198,30 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
                 node = f"{net}{col}"
                 # node_0 is the far end; the last one is where the column circuits are
                 for i in range(pieces):
-                    d.wire(f"{node}_{i}", f"{node}_{i + 1}", wires[f"{net}{MUX * b + c}"], ("m2",), 1 / pieces)
+                    d.wire(f"{node}_{i}", f"{node}_{i + 1}", v["bl_ohm"] * (rows + 2) / pieces,
+                           v["bl"] * (rows + 2) / pieces)
                     count = others * (i + 1) // pieces - others * i // pieces
                     d.add(f"noff{node}_{i} {node}_{i} 0 0 0 0 nmos_sram l=20n nfin={count}")
                 d.add(f".ic v({node}_{pieces})={d.vdd}")
-            bl, blb = f"BL{col}_{pieces}", f"BLB{col}_{pieces}"
+                # on to the precharge, the write mux and the read mux
+                ohm = [0, v["bl_pre_ohm"], v["bl_wmux_ohm"], v["bl_rmux_ohm"]]
+                for i, (n, m) in enumerate(((f"{node}_{pieces}", f"{node}_p"), (f"{node}_p", f"{node}_w"),
+                                            (f"{node}_w", f"{node}_r"))):
+                    d.wire(n, m, ohm[i + 1] - ohm[i], v["bl_end"] / 3)
+                for n in "pw":
+                    d.add(f"rstub{node}_{n} {node}_{n} {node}_{n}s {v['bl_stub_ohm']}")
             for r, at in zip(real, (0, pieces - 1)):
                 value = memory[MUX * r + c] >> b & 1
                 d.x("bitcell", f"BL{col}_{at}", f"BLB{col}_{at}", f"wl{r}_{b}", f"q{r}_{col}", f"qb{r}_{col}")
+                d.add(*(f"cless{r}{n}{col} {n}{col}_{at} 0 {-v['bl_wl']}f" for n in ("BL", "BLB")))
                 d.add(f".ic v(q{r}_{col})={d.vdd * value} v(qb{r}_{col})={d.vdd * (1 - value)}")
-            d.x("precharge", bl, blb, f"PCHB_{b}")
-            d.x("read_mux", bl, blb, f"YB{c}_{b}", f"rdlm{b}", f"rdlbm{b}")
-            d.x("write_mux", bl, blb, f"WY{c}_{b}", f"wdlm{b}", f"wdlbm{b}")
-        for net in ("RDL", "RDLB"):
-            d.wire(f"{net}m{b}", f"{net}{b}", wires[f"{net}{b}"], ("m2", "m3"))
-        for net in ("WDL", "WDLB"):
-            d.wire(f"{net}m{b}", f"{net}{b}", wires[f"{net}{b}"], ("m3", "m4"))
-        d.wire(f"D{b}", f"Dw{b}", wires[f"D{b}"], ("m2", "m3"))
+            d.x("precharge", f"BL{col}_ps", f"BLB{col}_ps", f"PCHB_{b}")
+            d.x("read_mux", f"BL{col}_r", f"BLB{col}_r", f"YB{c}_{b}", f"rdlm{b}", f"rdlbm{b}")
+            d.x("write_mux", f"BL{col}_ws", f"BLB{col}_ws", f"WY{c}_{b}", f"wdlm{b}", f"wdlbm{b}")
+        d.add(path.sense_lines(f"rdl{b}_", (f"rdlm{b}", f"rdlbm{b}"), (f"rdl{b}", f"rdlb{b}"), d.level))
+        for net in ("wdl", "wdlb"):
+            d.wire(f"{net}{b}", f"{net}m{b}", v["wdl_ohm"], v["wdl"])
+        d.wire(f"D{b}", f"Dw{b}", v["d_ohm"], v["d"])
         d.x("write_driver", f"Dw{b}", f"wdl{b}", f"wdlb{b}")
         against = (b % 2 == 0) ^ flip  # the value that this amplifier's offset works against
         d.x(f"sense_amp{int(against)}", f"rdl{b}", f"rdlb{b}", f"SAE_{b}", f"SPCB_{b}")
@@ -283,9 +271,10 @@ class _Waves:
 def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
-             hold: float = HOLD, step: float = 1.0) -> Result:
+             hold: float = HOLD, step: float = 1.0, level: str = "nominal") -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
-    `memory` is what they hold at the start, by address; `logic` replaces the control logic."""
+    `memory` is what they hold at the start, by address; `logic` replaces the control logic. `level` picks the
+    wires, one of pex.process.LEVELS."""
     n_bits = cols // MUX
     bits = (0, n_bits - 1) if bits is None else bits
     real = (0, rows - 1)
@@ -293,7 +282,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
         raise ValueError(f"only the addresses of rows {real} have real cells")
     mask = sum(1 << b for b in bits)
     memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
-    d = _Deck(vdd)
+    d = _Deck(vdd, level)
     _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip)
 
     stop = START + len(ops) * cycle + TAIL
@@ -393,24 +382,24 @@ def _cycle(w: _Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float
     return Cycle(op, output, expected, max(changes, default=None), split, residue)
 
 
-def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7,
-                step: float = 5.0) -> dict[str, tuple[float, float]]:
+def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7, step: float = 5.0,
+                level: str = "nominal") -> dict[str, tuple[float, float]]:
     """(setup, hold) of each group of inputs in ps, rounded up to `step`: the closest that data may change
     before and after the clock edge without the register failing or being more than 3 ps late."""
     edge, late, n_bits = 300.0, 3.0, cols // MUX
-    offsets = [step * i for i in range(-round(10 / step), round(30 / step) + 1)]
+    offsets = [step * i for i in range(-round(10 / step), round(60 / step) + 1)]
     n = control.Netlist("plain", ("ck", "d", "qn"))
     n.add("DFFHQNx1", "qn", "ck", "d")
     r = control.Netlist("resettable", ("ck", "d", "qn"))
     r.add("DFFASRHQNx1", "qn", CLK="ck", D="d", RESETn="VDD", SETn="VDD")
     tree = control.Netlist("tree", ("clk", "ck"))
     tree.add("BUFx4f", "ck", "clk")
-    d = _Deck(vdd)
-    d.add(control.spice_cells(n, r, tree), n.spice(), r.spice(), tree.spice())
+    d = _Deck(vdd, level)
+    d.add(control.spice_cells(n, r, tree, extracted=level != "low"), n.spice(), r.spice(), tree.spice())
     d.source("clk", [(0, 0), (90, 0), (110, 1), (190, 1), (210, 0), (edge - SLEW / 2, 0), (edge + SLEW / 2, 1)])
     d.x("tree", "clk", "ck")
-    d.wire("ck", "ckd", {"m3": TO_DATA}, ("m3",))
-    d.ladder("ckd", "ck", {"m3": cols * path.COL}, ("m3",), n_bits)
+    d.routed("ck", "ckd", TO_DATA)
+    d.ladder("ckd", "ck", n_bits, BIT * per_um(process(level).m123, 18), BIT * ROUTED[level])
     for b in range(n_bits):
         d.x("plain", f"ck_{b}", "vss", f"load{b}")
     # copies of the clock without load, so that they can drive as many registers as needed
