@@ -7,6 +7,7 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 - `.venv/bin/asram array --rows 16 --cols 32` does the same for a finished array
 - `.venv/bin/asram block precharge --units 8` does the same for a block next to the array
 - `.venv/bin/asram datapath --rows 16 --cols 32` does the same for an array with all its circuits
+- `.venv/bin/asram macro` builds the finished 64 x 8 macro with its views and runs DRC and LVS (needs OpenROAD)
 - The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions
