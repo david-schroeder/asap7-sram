@@ -1,11 +1,12 @@
 """asram: build and check SRAM layouts."""
 import argparse
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from . import array, config, geom, render, tech
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
-from .sim import margins, models
+from .sim import margins, models, path
 from .verify import drc, lvs
 
 # A bare tile has no well taps; `asram array` does, and must pass every rule.
@@ -88,6 +89,36 @@ def cmd_margins(args) -> int:
     return 0
 
 
+def _path_report(args, corner: str) -> tuple[bool, list[str]]:
+    fins, size = BITCELLS[args.cell].FINS, (args.rows, args.cols, corner)
+    needed = path.needed_split(corner, vdd=args.vdd)
+    delay = path.sense_delay(*size, args.split, vdd=args.vdd, fins=fins)
+    if delay is None:
+        return False, [f"{corner}: the sense lines never get {args.split:g} mV apart"]
+    reads = [path.read(*size, bit, delay, args.vdd, fins) for bit in (0, 1)]
+    writes = [path.write(*size, bit, args.vdd, fins) for bit in (0, 1)]
+    flips = [w.flip_time for w in writes]
+    slowest = "never" if None in flips else f"after {max(flips):.0f} ps"
+    return all(x.ok for x in reads + writes), [
+        f"{corner}: wordline {reads[0].wl_delay:.0f} ps, {args.split:g} mV on the sense lines after {delay:.0f} ps "
+        f"(the amplifier needs {needed} mV), cell flips {slowest}",
+        f"    reads 0 and 1: {['FAIL', 'ok'][all(x.ok for x in reads)]}, "
+        f"writes 0 and 1: {['FAIL', 'ok'][all(x.ok for x in writes)]}, "
+        f"other cells on the row: {['LOST DATA', 'kept'][all(x.neighbours_kept for x in reads + writes)]}"]
+
+
+def cmd_path(args) -> int:
+    print(f"{args.rows} rows x {args.cols} columns, {args.vdd} V, 27 C, estimated wires, "
+          f"{1000 * path.OFFSET:.0f} mV assumed offset in the sense amplifier")
+    models.osdi()
+    # One simulation at a time per corner: ngspice.run rewrites the corner's model file every time.
+    with ThreadPoolExecutor(len(models.CORNERS)) as pool:
+        results = list(pool.map(lambda c: _path_report(args, c), models.CORNERS))
+    for _, lines in results:
+        print("\n".join(f"  {line}" for line in lines))
+    return int(not all(ok for ok, _ in results))
+
+
 def cmd_fetch_models(args) -> int:
     print(models.fetch())
     print(models.osdi())
@@ -114,6 +145,7 @@ def main(argv=None) -> int:
                            ("array", cmd_array, "build a finished array, then run DRC and LVS"),
                            ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
+                           ("path", cmd_path, "simulate a read and a write through all circuits"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
                            ("fetch-models", cmd_fetch_models, "download and compile BSIM-CMG")):
         p = sub.add_parser(name, help=text)
@@ -128,7 +160,11 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=6)
         if fn is cmd_array:
             p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
-        if fn is cmd_margins:
+        if fn is cmd_path:
+            p.add_argument("--rows", type=int, default=16)
+            p.add_argument("--cols", type=int, default=32)
+            p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
+        if fn in (cmd_margins, cmd_path):
             p.add_argument("--vdd", type=float, default=0.7)
     args = ap.parse_args(argv)
     return args.fn(args)
