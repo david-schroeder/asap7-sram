@@ -68,3 +68,9 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. `asram path` and the control logic still use older estimates that are about
   two times too fast.
+- The sense amplifier's 30 mV offset in the simulations is an assumption.
+
+## Licence
+
+BSD-3-Clause, see `LICENSE`. `decks/asap7.drc` comes from OpenROAD-flow-scripts and stays under the
+BSD-2-Clause licence in its header. The PDK and the BSIM-CMG source are not part of this repository.
