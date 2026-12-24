@@ -15,7 +15,7 @@ from asap7_sram.pex.process import EPS0, EPS_METAL, Z, per_um
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
 
-pytestmark = pytest.mark.skipif(not tables.available(), reason="rcx_patterns.rules not found, set ORFS_ROOT")
+pytestmark = pytest.mark.skipif(not tables.available(), reason="rcx_patterns.rules not found, set ORFS")
 CELL = BITCELLS["111"]
 RAW = replace(process(), metal_cap=1.0)  # the tables as they are
 

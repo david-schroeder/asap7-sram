@@ -12,8 +12,9 @@ from bisect import bisect_left
 from functools import lru_cache
 from pathlib import Path
 
-ORFS = Path(os.environ.get("ORFS_ROOT", Path.home() / "work" / "tools" / "ORFS"))
-RULES = Path(os.environ.get("ASRAM_RCX_RULES", ORFS / "flow" / "platforms" / "asap7" / "rcx_patterns.rules"))
+from .. import config
+
+RULES = Path(os.environ.get("ASRAM_RCX_RULES", config.ORFS / "flow" / "platforms" / "asap7" / "rcx_patterns.rules"))
 WIDTH = {1: 18, 2: 18, 3: 18, 4: 24}  # nm, the only width in the tables
 
 
@@ -25,7 +26,7 @@ def available() -> bool:
 def _load() -> dict[tuple[int, int, int | None], list[tuple[float, float, float]]]:
     """(metal, metal below, metal above) -> [(spacing nm, coupling, ground)] with fF/um, per side."""
     if not available():
-        raise FileNotFoundError(f"{RULES} not found; set ORFS_ROOT or ASRAM_RCX_RULES")
+        raise FileNotFoundError(f"{RULES} not found; set ORFS or ASRAM_RCX_RULES")
     tables, rows = {}, None
     for line in RULES.read_text().splitlines():
         tok = line.split()

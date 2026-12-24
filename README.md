@@ -12,8 +12,8 @@ as a netlist, but not drawn, so there is no macro yet.
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
-| DRC | arrays with all circuits clean, outline included, checked up to 64 × 32 |
-| LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 32 |
+| DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 |
+| LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
 
 ## Setup
@@ -35,12 +35,13 @@ asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 64 rows
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
+asram extract datapath   # wire and contact resistance and capacitance of a layout
 asram render     # pictures of the cell
 pytest
 ```
 
 Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPENVAF`. Set `ORFS` to an
-OpenROAD-flow-scripts checkout to test the views against it.
+OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 
 ## Roadmap
 
@@ -63,10 +64,7 @@ OpenROAD-flow-scripts checkout to test the views against it.
   of a series stack differently, and one spells two pin names differently.
 - The PDK's transistor cards are for BSIM-CMG 107 and run here on version 111. On-current at TT is
   6 to 9 % below the ASAP7 paper.
-- There is no parasitic extraction yet. `asram path` uses estimated wire
-  loads and an assumed 30 mV offset in the sense amplifier, so its delays are optimistic.
-
-## Licence
-
-BSD-3-Clause, see `LICENSE`. `decks/asap7.drc` comes from OpenROAD-flow-scripts and stays under the
-BSD-2-Clause licence in its header. The PDK and the BSIM-CMG source are not part of this repository.
+- `asram extract` finds wire and contact resistance and capacitance, compared with OpenRCX and with the PDK's own
+  standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
+  setting in `pex/process.py`. `asram path` and the control logic still use older estimates that are about
+  two times too fast.
