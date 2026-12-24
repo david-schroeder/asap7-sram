@@ -13,6 +13,9 @@ SERIES_ORDER_DIFFERS = {"SDFLx1", "SDFLx2", "SDFLx3", "OAI221xp5", "AOI211xp5", 
 # match. The flip-flop's layout spells RESETn and SETn with a capital N.
 INPUT_ORDER_DIFFERS = {"AND4x1", "AO21x1", "AO21x2", "AOI32xp33", "DFFASRHQNx1", "FAx1", "OAI31xp33",
                        "OAI31xp67", "OAI322xp33", "OAI32xp33", "OAI33xp33", "OR2x6", "XNOR2x1", "XOR2x2"}
+# In these, some SDT is a fin taller than the ACTIVE under it, which SDT.ACTIVE.AUX.2 forbids.
+SDT_PAST_ACTIVE = {"AO33x2", "BUFx2", "BUFx4", "BUFx4f", "CKINVDCx9p33", "ICGx2p67DC", "ICGx4DC", "ICGx5p33DC",
+                   "ICGx6p67DC", "OAI22xp33"}
 NO_NETLIST = {"TAPCELL", "TAPCELL_WITH_FILLER", "FILLER", "FILLERxp5"}
 
 
@@ -46,21 +49,28 @@ def test_lvs_agrees_with_pdk_netlists(vt):
 @needs_pdk
 @needs_klayout
 def test_drc_on_abutted_standard_cells(tmp_path):
+    """The whole library, in lines of three rows: each cell between two mirror images of itself."""
     src = library("R")
+    boundary = src.layer(*tech.LAYERS["boundary"])
+    tap = src.cell("TAPCELL_ASAP7_75t_R")
+    cells = [c for c in src.top_cells() if c.name != tap.name]
     ly = geom.new_layout()
     top = ly.create_cell("rows")
-    boundary = src.layer(*tech.LAYERS["boundary"])
-    for row in range(4):
-        x = 0
-        for name in ("TAPCELL", "INVx1", "NAND2xp5", "NOR2xp33", "DFFHQNx1", "BUFx4", "TAPCELL"):
-            cell = src.cell(f"{name}_ASAP7_75t_R")
+    sites, per_line, line_pitch = [], 24, 1890  # more than 1 um between lines, where the deck looks for gates
+    for line in range(0, len(cells), per_line):
+        x, y = 0, geom.dbu(line_pitch * (line // per_line))
+        for cell in [tap, *cells[line:line + per_line], tap]:
             copy = ly.cell(cell.name)
             if copy is None:
                 copy = ly.create_cell(cell.name)
                 copy.copy_tree(cell)
-            y = geom.dbu(270 * (row + row % 2))
-            top.insert(kdb.CellInstArray(copy.cell_index(), kdb.Trans(0, bool(row % 2), x, y)))
+            for mirrored, dy in ((True, 0), (False, 0), (True, geom.dbu(540))):
+                top.insert(kdb.CellInstArray(copy.cell_index(), kdb.Trans(0, mirrored, x, y + dy)))
+            box = cell.bbox(boundary).moved(x, y) * (ly.dbu * 1000)
+            sites.append((cell.name.removesuffix("_ASAP7_75t_R"), box.enlarged(0, 280)))
             x += cell.bbox(boundary).right
-    markers = drc.run(geom.write_gds(ly, top, tmp_path / "rows.gds"))
-    # Two rules of the deck misfire on known-good cells.
-    assert {m.rule for m in markers} <= {"LIG.S.4-5", "V1.S.4"}, drc.summary(markers)
+    failing = {}
+    for m in drc.run(geom.write_gds(ly, top, tmp_path / "rows.gds")):
+        middle = kdb.DBox(*m.bbox).center()
+        failing.setdefault(m.rule, set()).update(name for name, box in sites if box.contains(middle))
+    assert failing == {"SDT.ACTIVE.AUX.2": SDT_PAST_ACTIVE}
