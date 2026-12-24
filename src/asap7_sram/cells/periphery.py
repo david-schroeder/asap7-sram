@@ -18,10 +18,11 @@ Column blocks in order from the array: precharge, write_mux, read_mux, sense_amp
   * M2 supply rails cross every block from edge to edge, 18 wide: VSS at y = 216 k, VDD at 108 + 216 k.
   * Bitlines enter on M2 at the bitcell's positions and end in read_mux, the last block that needs them.
   * MUX = 4 columns make a bit, 864 tall. Within a bit, RDL (378) and RDLB (486) go from read_mux to
-    sense_amp on M2, on the tracks that BL1 and BL2 leave free. WDL (396) and WDLB (468) go from
+    sense_amp on M2, on the tracks that BL1 and BL2 leave free. WDL (396) and WDLB (492) go from
     write_driver to write_mux on M4, 24 wide. Both blocks have a V3 landing there, and the macro draws
     the M4 between them. No other block may use M4 there.
-  * M4 edges must be on a 24 nm grid, which holds as long as column 0 is at a multiple of 24.
+  * Minimum-width M4 must be on tracks 48 apart (M4.AUX.2). Ours are at 12 + 48 k, which holds as long as
+    column 0 is at a multiple of 48.
   * Control lines run the full length of the block along y, so that they can be driven from one end.
 
 Row blocks: the wordline leaves at the top edge on M1, 18 wide, centred on x = 54 like in the bitcell.
@@ -42,7 +43,7 @@ from ..verify.lvs import Mos
 END = 270
 BIT = MUX * 216
 READ_TRACKS = {"RDL": 378, "RDLB": 486}  # M2, y within a bit
-WRITE_TRACKS = {"WDL": 396, "WDLB": 468}  # M4, y within a bit
+WRITE_TRACKS = {"WDL": 396, "WDLB": 492}  # M4, y within a bit
 
 
 class Block:
