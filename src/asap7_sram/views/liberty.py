@@ -1,0 +1,105 @@
+"""Liberty timing and power model, with the groups, units and arcs of the FakeRAM libraries in ORFS."""
+from . import INPUTS, Macro, Table, check
+
+
+def text(macro: Macro) -> str:
+    check(macro)
+    m, t, p = macro, macro.timing, macro.power
+    corner = f"{m.process.lower()}_{m.voltage:g}_{m.temperature:g}"
+    slews, loads = _list(t.slews), _list(t.loads)
+
+    def template(kind, name, *axes):
+        body = [f"variable_{i} : {var};" for i, (var, _) in enumerate(axes, 1)]
+        body += [f'index_{i} ("{index}");' for i, (_, index) in enumerate(axes, 1)]
+        return _group(f"{kind}({m.name}_{name})", *body)
+
+    def bus_type(name, bits):
+        return _group(f"type({m.name}_{name})", "base_type : array;", "data_type : bit;",
+                      f"bit_width : {bits};", f"bit_from : {bits - 1};", "bit_to : 0;", "downto : true;")
+
+    def table(group, name, rows: Table, *indices):
+        return _group(f"{group}({m.name}_{name})", *(f'index_{i} ("{x}");' for i, x in enumerate(indices, 1)),
+                      "values (" + ", ".join(f'"{_list(r)}"' for r in rows) + ");")
+
+    def energy(name, rise, fall, *when):
+        n = len(t.slews)
+        return _group("internal_power()", *when, *table("rise_power", name, ((rise,) * n,), slews),
+                      *table("fall_power", name, ((fall,) * n,), slews))
+
+    def constraints(pin):
+        out = []
+        for kind in ("setup", "hold"):
+            rows = t.constraint(kind, pin)
+            out += _group("timing()", "related_pin : clk;", f"timing_type : {kind}_rising;",
+                          *(line for edge in ("rise", "fall")
+                            for line in table(f"{edge}_constraint", "constraint_template", rows, slews, slews)))
+        return out
+
+    def data_input(name):
+        bits, _ = m.signals[name]
+        group = f"pin({name})" if bits is None else f"bus({name})"
+        extra, conditions = [], ((),)
+        if name == "addr_in":
+            extra = [f"bus_type : {m.name}_ADDRESS;"]
+        elif name == "wd_in":
+            extra = [f"bus_type : {m.name}_DATA;",
+                     *_group("memory_write()", "address : addr_in;", 'clocked_on : "clk";')]
+            conditions = (('when : "(! (we_in) )";',), ('when : "(we_in)";',))
+        return _group(group, *extra, "direction : input;", f"capacitance : {_num(p.input_cap)};",
+                      *constraints(name),
+                      *(line for when in conditions
+                        for line in energy("energy_template_sigslew", p.input_energy, p.input_energy, *when)))
+
+    clk = _group("pin(clk)", "direction : input;", f"capacitance : {_num(p.clk_cap)};", "clock : true;",
+                 f"min_period : {_num(t.min_period)};", *energy("energy_template_clkslew", p.cycle_energy, 0))
+    out = _group("bus(rd_out)", f"bus_type : {m.name}_DATA;", "direction : output;",
+                 f"max_capacitance : {_num(t.loads[-1])};", *_group("memory_read()", "address : addr_in;"),
+                 *_group("timing()", 'related_pin : "clk";', "timing_type : rising_edge;",
+                         "timing_sense : non_unate;",
+                         *(line for edge in ("rise", "fall")
+                           for line in table(f"cell_{edge}", "mem_out_delay_template", t.clk_to_out, slews, loads)),
+                         *(line for edge in ("rise", "fall")
+                           for line in table(f"{edge}_transition", "mem_out_slew_template", (t.out_slew,), loads))))
+    cell = _group(f"cell({m.name})", f"area : {m.width * m.height / 1e6:.3f};", "interface_timing : true;",
+                  *_group("memory()", "type : ram;", f"address_width : {m.address_bits};",
+                          f"word_width : {m.bits};"),
+                  *clk, *out, *(line for name in INPUTS for line in data_input(name)),
+                  f"cell_leakage_power : {_num(p.leakage)};")
+
+    comment = "NOT A REAL MACRO, made up: " + m.made_up if m.made_up else m.note or "SRAM"
+    library = _group(
+        f"library({m.name})", "technology (cmos);", "delay_model : table_lookup;", "revision : 1.0;",
+        f'comment : "{comment}";', 'time_unit : "1ns";', 'voltage_unit : "1V";', 'current_unit : "1uA";',
+        'leakage_power_unit : "1uW";', "nom_process : 1;", f"nom_temperature : {m.temperature:.3f};",
+        f"nom_voltage : {_num(m.voltage)};", "capacitive_load_unit (1,pf);", 'pulling_resistance_unit : "1kohm";',
+        *_group(f"operating_conditions({corner})", "process : 1;", f"temperature : {m.temperature:.3f};",
+                f"voltage : {_num(m.voltage)};", "tree_type : balanced_tree;"),
+        "default_cell_leakage_power : 0;", "default_fanout_load : 1;", "default_inout_pin_cap : 0.0;",
+        "default_input_pin_cap : 0.0;", "default_output_pin_cap : 0.0;",
+        f"default_max_transition : {_num(t.slews[-1])};", f"default_operating_conditions : {corner};",
+        "default_leakage_power_density : 0.0;", "slew_derate_from_library : 1.000;",
+        *(f"slew_{end}_threshold_pct_{edge} : {pct};" for edge in ("fall", "rise")
+          for end, pct in (("lower", "20.000"), ("upper", "80.000"))),
+        *(f"{end}_threshold_pct_{edge} : 50.000;" for end in ("input", "output") for edge in ("fall", "rise")),
+        *template("lu_table_template", "mem_out_delay_template",
+                  ("input_net_transition", slews), ("total_output_net_capacitance", loads)),
+        *template("lu_table_template", "mem_out_slew_template", ("total_output_net_capacitance", loads)),
+        *template("lu_table_template", "constraint_template",
+                  ("related_pin_transition", slews), ("constrained_pin_transition", slews)),
+        *template("power_lut_template", "energy_template_clkslew", ("input_transition_time", slews)),
+        *template("power_lut_template", "energy_template_sigslew", ("input_transition_time", slews)),
+        "library_features(report_delay_calculation);",
+        *bus_type("DATA", m.bits), *bus_type("ADDRESS", m.address_bits), *cell)
+    return "\n".join(["/*", *(f" * {line}" for line in m.header()), " */", *library, ""])
+
+
+def _group(head: str, *body: str) -> list[str]:
+    return [f"{head} {{", *(f"    {line}" for line in body), "}"]
+
+
+def _num(v: float) -> str:
+    return f"{v:.6g}"
+
+
+def _list(values) -> str:
+    return ", ".join(map(_num, values))
