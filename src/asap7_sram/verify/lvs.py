@@ -1,0 +1,228 @@
+"""Device extraction and netlist comparison for ASAP7, on klayout's Python API.
+
+Devices are extracted with three terminals. Bulk is not compared: neither the standard cells nor
+the bare bitcell contain well taps, so their wells are not tied to a supply inside the layout.
+Which well a device sits in is still checked, because extraction only recognises NMOS outside
+WELL under NSELECT and PMOS inside WELL under PSELECT.
+"""
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import klayout.db as kdb
+
+from .. import tech
+
+VTS = ("sram", "rvt", "lvt", "slvt")
+MODELS = [f"{t}mos_{vt}" for t in "np" for vt in VTS]
+
+
+@dataclass(frozen=True)
+class Mos:
+    model: str
+    d: str
+    g: str
+    s: str
+    nfin: int
+
+
+@dataclass
+class Result:
+    match: bool
+    layout: kdb.Netlist
+    reference: kdb.Netlist
+    log: list[str]
+
+
+class _Log(kdb.GenericNetlistCompareLogger):
+    def __init__(self):
+        super().__init__()
+        self.lines: list[str] = []
+
+    def net_mismatch(self, a, b, msg=""):
+        self.lines.append(f"net: layout {a and a.expanded_name()} / reference {b and b.expanded_name()} {msg}")
+
+    def device_mismatch(self, a, b, msg=""):
+        self.lines.append(f"device: layout {a and a.expanded_name()} / reference {b and b.expanded_name()} {msg}")
+
+    def device_match_with_different_parameters(self, a, b):
+        self.lines.append(f"device size: layout W={a.parameter('W'):.3f} / reference W={b.parameter('W'):.3f}")
+
+    def device_match_with_different_device_classes(self, a, b):
+        self.lines.append(f"device type: layout {a.device_class().name} / reference {b.device_class().name}")
+
+
+def _flat_copy(layout: kdb.Layout, top: kdb.Cell) -> tuple[kdb.Layout, kdb.Cell]:
+    """Flattened copy that keeps only the labels drawn in `top` itself. A label inside a leaf
+    cell names that cell's net, not one net of the block."""
+    work = kdb.Layout()
+    work.dbu = layout.dbu
+    cell = work.create_cell(top.name)
+    cell.copy_tree(top)
+    for child in cell.called_cells():
+        for li in work.layer_indexes():
+            shapes = work.cell(child).shapes(li)
+            for text in [s for s in shapes.each(kdb.Shapes.STexts)]:
+                shapes.erase(text)
+    cell.flatten(-1, True)
+    return work, cell
+
+
+def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = ()) -> kdb.Netlist:
+    """Flat extraction. Nets labelled with a name in `join` count as connected; use that only for
+    supplies that a later level straps together."""
+    layout, top = _flat_copy(layout, top)
+    l2n = kdb.LayoutToNetlist(kdb.RecursiveShapeIterator(layout, top, []))
+    lay = {n: l2n.make_layer(layout.layer(*ld), n) for n, ld in tech.LAYERS.items()}
+    text = {}
+    for m in ("m1", "m2", "m3"):
+        gds = tech.LAYERS[m][0]
+        # our own labels sit on the label datatype, the standard cells' on the pin datatype
+        text[m] = [l2n.make_text_layer(layout.layer(gds, dt), f"{m}_text{dt}")
+                   for dt in (tech.LABEL_DATATYPE, 251)]
+
+    gate = lay["gate"] - lay["gcut"]
+    l2n.register(gate, "gate_net")
+    nact = (lay["active"] & lay["nselect"]) - lay["well"]
+    pact = lay["active"] & lay["pselect"] & lay["well"]
+    vt = {"sram": lay["sramvt"], "lvt": lay["lvt"], "slvt": lay["slvt"]}
+    marked = lay["sramvt"] + lay["lvt"] + lay["slvt"]
+
+    sds = []
+    for t, act in (("n", nact), ("p", pact)):
+        # Only real channels split the diffusion; a cut gate leaves nothing over the fin.
+        sd = act - gate
+        l2n.register(sd, f"{t}sd")
+        sds.append(sd)
+        for name in VTS:
+            chan = act & gate
+            chan = chan - marked if name == "rvt" else chan & vt[name]
+            l2n.extract_devices(kdb.DeviceExtractorMOS3Transistor(f"{t}mos_{name}"),
+                                {"SD": sd, "G": chan, "P": gate})
+
+    for layer in [*sds, gate, *(lay[n] for n in ("sdt", "lisd", "lig", "v0", "m1", "v1", "m2", "v2", "m3"))]:
+        l2n.connect(layer)
+    pairs = [(sd, lay["sdt"]) for sd in sds]
+    pairs += [(lay[a], lay[b]) for a, b in (
+        ("sdt", "lisd"), ("lisd", "lig"), ("lisd", "v0"), ("lig", "v0"), ("v0", "m1"),
+        ("m1", "v1"), ("v1", "m2"), ("m2", "v2"), ("v2", "m3"))]
+    pairs.append((gate, lay["lig"]))
+    pairs += [(lay[m], t) for m, ts in text.items() for t in ts]
+    for a, b in pairs:
+        l2n.connect(a, b)
+    for name in join:
+        l2n.join_net_names(name)
+    l2n.extract_netlist()
+    return l2n.netlist().dup()
+
+
+def reference(name: str, devices: Iterable[Mos], pins: Iterable[str]) -> kdb.Netlist:
+    nl = kdb.Netlist()
+    classes = {}
+    for model in MODELS:
+        classes[model] = kdb.DeviceClassMOS3Transistor()
+        classes[model].name = model
+        nl.add(classes[model])
+    ckt = kdb.Circuit()
+    ckt.name = name
+    nl.add(ckt)
+    nets: dict[str, kdb.Net] = {}
+
+    def net(n):
+        if n not in nets:
+            nets[n] = ckt.create_net(n)
+        return nets[n]
+
+    for i, m in enumerate(devices):
+        dev = ckt.create_device(classes[m.model], f"M{i}")
+        for term, n in (("D", m.d), ("G", m.g), ("S", m.s)):
+            dev.connect_terminal(term, net(n))
+        dev.set_parameter("L", tech.GATE_W / 1000)
+        dev.set_parameter("W", m.nfin * tech.FIN_PITCH / 1000)
+    for p in pins:
+        ckt.connect_pin(ckt.create_pin(p), net(p))
+    return nl
+
+
+def read_cdl(path: Path) -> dict[str, tuple[list[Mos], list[str]]]:
+    """Subcircuits of a flat transistor-level CDL file as name -> (devices, pins)."""
+    cells: dict[str, tuple[list[Mos], list[str]]] = {}
+    current = None
+    for line in re.sub(r"\n\+", " ", path.read_text()).splitlines():
+        tok = line.split()
+        if not tok or tok[0].startswith("*"):
+            continue
+        if tok[0].upper() == ".SUBCKT":
+            current = cells.setdefault(tok[1], ([], tok[2:]))
+        elif tok[0].upper() == ".ENDS":
+            current = None
+        elif current is not None and tok[0].upper().startswith("M"):
+            nfin = next(int(t.split("=")[1]) for t in tok if t.startswith("nfin="))
+            current[0].append(Mos(tok[5], tok[1], tok[2], tok[3], nfin))
+    return cells
+
+
+def _merge_folded_stacks(ckt: kdb.Circuit) -> None:
+    """Join internal nets that must sit at the same voltage because they connect to the same
+    gates and nets through equally proportioned devices. A wide series stack drawn as several
+    legs then compares equal to the single stack in the netlist."""
+    def signature(net):
+        if net.pin_count() or net.subcircuit_pin_count():
+            return None
+        parts: dict[tuple, float] = {}
+        for ref in net.each_terminal():
+            dev, term = ref.device(), ref.terminal_def().name
+            if term == "G":
+                return None
+            other = dev.net_for_terminal("S" if term == "D" else "D")
+            if other is None or other.cluster_id == net.cluster_id and other.name == net.name:
+                return None
+            key = (dev.device_class().name, dev.net_for_terminal("G").expanded_name(),
+                   other.expanded_name(), round(dev.parameter("L"), 6))
+            parts[key] = parts.get(key, 0) + dev.parameter("W")
+        if len(parts) < 2:
+            return None
+        total = sum(parts.values())
+        return tuple(sorted((k, round(w / total, 4)) for k, w in parts.items()))
+
+    while True:
+        ckt.combine_devices()
+        seen: dict[tuple, kdb.Net] = {}
+        for net in ckt.each_net():
+            sig = signature(net)
+            if sig is None:
+                continue
+            if sig in seen:
+                ckt.join_nets(seen[sig], net)
+                break
+            seen[sig] = net
+        else:
+            return
+
+
+def compare(layout_nl: kdb.Netlist, ref: kdb.Netlist) -> Result:
+    a, b = layout_nl.dup(), ref.dup()
+    for nl in (a, b):
+        nl.combine_devices()
+        nl.purge()
+        for ckt in nl.each_circuit():
+            _merge_folded_stacks(ckt)
+        nl.purge()
+    ca, cb = (nl.circuit_by_name(next(iter(nl.each_circuit_top_down())).name) for nl in (a, b))
+    log = _Log()
+    cmp = kdb.NetlistComparer(log)
+    cmp.max_depth = 50
+    cmp.max_branch_complexity = 500
+    for model in MODELS:
+        da, db = a.device_class_by_name(model), b.device_class_by_name(model)
+        if da and db:
+            da.equal_parameters = (kdb.EqualDeviceParameters(da.parameter_id("W"), 0.0005, 0)
+                                   + kdb.EqualDeviceParameters(da.parameter_id("L"), 0.0005, 0))
+            cmp.same_device_classes(da, db)
+    cmp.same_circuits(ca, cb)
+    ok = cmp.compare(a, b)
+    if ok and not sum(1 for _ in ca.each_device()):
+        ok = False
+        log.lines.append("no devices found in the layout")
+    return Result(ok, a, b, log.lines)

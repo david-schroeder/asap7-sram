@@ -1,0 +1,27 @@
+# asap7-sram
+
+SRAM layout generator for ASAP7. Status and roadmap are in README.md.
+
+## Commands
+- `.venv/bin/asram bitcell` builds the bitcell and a tile and runs DRC and LVS
+- `.venv/bin/pytest tests/test_bitcell.py` (also `test_pdk_baseline.py`, `test_sim.py`); the three files are
+  independent, so run them in parallel
+
+## Conventions
+- All drawing coordinates are nm, on a 0.25 nm grid. Draw through `geom.Canvas`.
+- Fins are horizontal and gates vertical, fixed by the PDK. So wordlines run along y and bitlines along x,
+  and an array *row* is a vertical stripe.
+- SRAM cell edges sit on a fin centre. Moving them between fins breaks the pull-up spacing.
+- Bitcells follow the contract in `cells/bitcell.py`, so arrays and periphery can take any of them.
+- Shapes on a cell edge are drawn in full, crossing the edge, and coincide with the mirrored neighbour's.
+
+## Checks
+- The rule source is `asap7_drm_201207a.pdf` in the PDK. The deck has had wrong rules before: when a result
+  looks too good, read the manual and damage the layout to see whether the deck notices.
+- Every new cell gets a DRC test, an LVS test, and tests that a damaged version fails.
+- DRC runs flat. In KLayout's deep mode, markers come back in leaf-cell coordinates.
+- `PENDING_RULES` in `cli.py` lists rules that are knowingly open. Do not add to it to make a test pass.
+
+## Commits
+- Never add a `Co-Authored-By` line for Claude, or a Claude session link, to a commit message.
+- The rest of the rules are in CONTRIBUTING.md.

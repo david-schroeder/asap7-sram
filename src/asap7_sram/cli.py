@@ -1,0 +1,92 @@
+"""asram: build and check SRAM layouts."""
+import argparse
+import sys
+
+from . import array, config, geom, render
+from .cells import BITCELLS
+from .cells.bitcell import reference_devices
+from .sim import margins, models
+from .verify import drc, lvs
+
+# Needs well taps, which arrive with the array edge cells.
+PENDING_RULES = {"ACTIVE.LUP.1"}
+
+
+def cmd_bitcell(args) -> int:
+    cell = BITCELLS[args.cell]
+    ly = geom.new_layout()
+    single = cell.build(ly)
+    tile = array.tile(ly, cell, args.rows, args.cols)
+    gds = geom.write_gds(ly, single, config.BUILD / f"{single.name}.gds")
+    tile_gds = geom.write_gds(ly, tile, config.BUILD / f"{tile.name}.gds")
+    print(f"{cell.NAME}: {cell.WIDTH} x {cell.HEIGHT} nm, {cell.WIDTH * cell.HEIGHT / 1e6:.4f} um2")
+    print(f"  wrote {gds}\n  wrote {tile_gds}")
+
+    markers = drc.run(tile_gds)
+    inner = drc.interior(markers, cell.WIDTH * args.rows, cell.HEIGHT * args.cols, cell.WIDTH)
+    bad = [m for m in inner if m.rule not in PENDING_RULES]
+    print(f"DRC inside the {args.rows}x{args.cols} tile: {drc.summary(bad)}")
+    print(f"  not counted: {len(markers) - len(inner)} markers on the unfinished outline, "
+          f"{len(inner) - len(bad)} for missing well taps")
+
+    res = lvs.compare(lvs.extract(ly, tile, ("VDD", "VSS")),
+                      lvs.reference(tile.name, *reference_devices(cell, args.rows, args.cols)))
+    print(f"LVS of the tile: {'match' if res.match else 'MISMATCH'}")
+    for line in res.log[:20]:
+        print(f"  {line}")
+    return int(bool(bad) or not res.match)
+
+
+def cmd_margins(args) -> int:
+    fins = BITCELLS[args.cell].FINS
+    print(f"PU:PG:PD {fins}, {args.vdd} V, 27 C, no mismatch")
+    for corner in models.CORNERS:
+        m = margins.analyse(fins, corner, args.vdd)
+        trip = "never" if m.write_trip is None else f"{m.write_trip:.0f} mV"
+        print(f"  {corner}: hold SNM {m.hold_snm:.0f} mV, read SNM {m.read_snm:.0f} mV, "
+              f"writes at BL = {trip}, read bump {m.read_bump:.0f} mV, "
+              f"read current {m.read_current:.1f} uA")
+    return 0
+
+
+def cmd_fetch_models(args) -> int:
+    print(models.fetch())
+    print(models.osdi())
+    return 0
+
+
+def cmd_render(args) -> int:
+    cell = BITCELLS[args.cell]
+    gds = config.BUILD / f"{cell.NAME}.gds"
+    if not gds.exists():
+        ly = geom.new_layout()
+        geom.write_gds(ly, cell.build(ly), gds)
+    front = ["well", "active", "fin", "gate", "gcut", "lisd", "lig", "boundary"]
+    metal = ["lisd", "lig", "v0", "m1", "v1", "m2", "boundary"]
+    for suffix, layers in (("front", front), ("metal", metal)):
+        print(render.png(gds, config.BUILD / f"{cell.NAME}_{suffix}.png", layers))
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="asram", description=__doc__)
+    sub = ap.add_subparsers(required=True)
+    for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
+                           ("margins", cmd_margins, "simulate read and write margins"),
+                           ("render", cmd_render, "draw a bitcell to PNG"),
+                           ("fetch-models", cmd_fetch_models, "download and compile BSIM-CMG")):
+        p = sub.add_parser(name, help=text)
+        p.set_defaults(fn=fn)
+        if fn is not cmd_fetch_models:
+            p.add_argument("--cell", choices=sorted(BITCELLS), default="111")
+        if fn is cmd_bitcell:
+            p.add_argument("--rows", type=int, default=8)
+            p.add_argument("--cols", type=int, default=6)
+        if fn is cmd_margins:
+            p.add_argument("--vdd", type=float, default=0.7)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
