@@ -19,10 +19,14 @@ The clock period has to be long enough for the precharge between two accesses. I
 is still being reset at the next edge, and that access is skipped.
 
 Why a delay chain and not a replica bitline: at 16 rows most of the time up to SAE is spent in gates, which
-the chain follows. The sense lines are 123 to 151 mV apart at SAE over TT, SS and FF at 0.7 V, and 96 mV at
-SS and 0.63 V; the assumed offset of the amplifier is 30 mV. A replica would shorten the access at FF by about
-5 ps, and it needs its own column in the array. More rows change that. The default Timing fits 16 rows only:
-with 64 rows it fails.
+the chain follows. The sense lines are 143 to 157 mV apart at SAE over TT, SS and FF at 0.7 V, 111 mV or more with
+the pessimistic wires of pex, and 116 mV at SS and 0.63 V; the assumed offset of the amplifier is 30 mV. A replica
+would shorten the access at FF by a few ps, and it needs its own column in the array. More rows change that. The
+default Timing fits 16 rows only: with 64 rows it fails.
+
+clk runs to every register without a buffer. One in front of the data registers would make wd_in need more hold
+than the 50 ps that FakeRAM asks. The way to the blocks matters most for PCHB: with 4 um of 18 nm wide M3 instead
+of the 1.5 um assumed in sim/access.py the wordline opens 5 ps too early at FF; 36 nm wide wire is good for 8 um.
 
 The transistors come from the PDK's netlist of the RVT library and are read when needed.
 """
@@ -185,7 +189,7 @@ class Timing:
     """Cells in series on the delays of an access. Two-input cells get ACT on the second input."""
     wordline: tuple[str, ...] = ()  # ACT to WLEN: the precharge has to be off first
     sense: tuple[str, ...] = ("AND2x2",) * 6  # ACT to SENSE: the bitlines need time
-    amplify: tuple[str, ...] = ("BUFx2", "AND2x2")  # SENSE to AMPLIFY: the read mux has to be off first
+    amplify: tuple[str, ...] = ("AND2x2",) * 2  # SENSE to AMPLIFY: the read mux has to be off first
     write: tuple[str, ...] = ("AND2x2",)  # SENSE to DONE: a write needs time, and so do the output latches
     hold: tuple[str, ...] = ("HB2xp67",)  # end of WLEN to HOLD: the wordline has to be off first
 
@@ -206,11 +210,10 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     count = col_bits + sum(row_bits)
     xa, xb = ([f"{x}{i}" for i in range(k)] for x, k in zip(("XA", "XB"), lines))
     wy, yb = ([f"{x}{i}" for i in range(MUX)] for x in ("WY", "YB"))
-    n = Netlist("control", ("clk", "ck", "ce", "we", *(f"addr{i}" for i in range(count)),
+    n = Netlist("control", ("clk", "ce", "we", *(f"addr{i}" for i in range(count)),
                             *xa, *xb, *wy, *yb, "PCHB", "SPCB", "SAE"))
 
     n.part = "registers"
-    n.add("BUFx4f", "ck", "clk")  # for the data registers; the registers here are on clk itself
     address = []
     for i in range(count):
         n.add("DFFHQNx1", f"an{i}", "clk", f"addr{i}")
@@ -243,7 +246,7 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     n.part = "rows"
     low, high = address[col_bits:col_bits + row_bits[0]], address[col_bits + row_bits[0]:]
     _decode(n, "XA", low, {1: "AND2x2", 2: "AND3x2", 3: "AND4x1"}, "wlen")
-    _decode(n, "XB", high, {1: "BUFx2", 2: "AND2x2", 3: "AND3x2"})
+    _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})
 
     n.part = "columns"
     n.add("BUFx12f", "PCHB", "busy")

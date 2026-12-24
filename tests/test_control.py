@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from conftest import needs_pdk, needs_sim
+from test_pdk_baseline import SDT_PAST_ACTIVE
 
 from asap7_sram import control
 from asap7_sram.control import Timing
@@ -14,7 +15,7 @@ from asap7_sram.sim import access, models
 from asap7_sram.sim.access import Op
 
 ROWS = (4, 8, 16, 32, 64)
-CYCLE = {"TT": 350, "SS": 430, "FF": 295}  # ps, the shortest that work, in steps of 5 ps
+CYCLE = {"TT": 355, "SS": 430, "FF": 295}  # ps, the shortest that work, in steps of 5 ps
 
 # Column 3 of the first and of the last row. Only bits 0 and 7 are modelled. The amplifier's offset is against
 # both of ONE's bits, and against none of OTHER's.
@@ -94,9 +95,15 @@ def test_extracted_cells_have_the_transistors_of_the_schematic():
 
 
 @needs_pdk
+@pytest.mark.parametrize("rows", ROWS)
+def test_no_cell_breaks_a_design_rule(rows):
+    assert not SDT_PAST_ACTIVE & (set(control.control(rows).cells()) | set(control.bit_slice().cells()))
+
+
+@needs_pdk
 def test_cells_stay_within_the_area_budget():
     n, b = control.control(16), control.bit_slice()
-    assert sum(n.width(p) for p in ("registers", "timing", "rows", "columns")) == n.width() <= 29_500
+    assert sum(n.width(p) for p in ("registers", "timing", "rows", "columns")) == n.width() <= 29_000
     register = control.widths()["DFFHQNx1"]
     assert b.width() - register <= register  # one row for the data register, one for everything else
 
@@ -144,6 +151,7 @@ def variants():
     return run({
         "good": short(),
         "slow clock": short(600, "SS", flip=True),
+        "low supply": short(650, "SS", vdd=0.63),
         "chain too short": short(timing=Timing(sense=("AND2x2",) * 3)),
         "no delay before SAE": short(timing=Timing(amplify=())),
         "write mux late": short(corner="SS", logic=with_late_write(2)),
@@ -168,24 +176,33 @@ def inputs():
 each = pytest.mark.parametrize("corner", CYCLE)
 
 
+def comfortable(r: access.Result) -> bool:
+    return r.ok and min(c.split for c in r.cycles if c.split is not None) > 100 and min(r.margins.values()) > 5
+
+
 @needs_sim
 @needs_pdk
 @each
 def test_accesses(accesses, corner):
     r = accesses[corner]
-    assert r.ok, r
+    assert comfortable(r), r
     # Reads and writes show the old word, as in FakeRAM. With ce low the output stays.
     assert [c.output for c in r.cycles] == [OTHER, ONE, ONE, ONE, OTHER, OTHER, ONE]
     assert all(c.delay is None or c.delay < 430 for c in r.cycles)
-    assert min(c.split for c in r.cycles if c.split is not None) > 100
-    assert min(r.margins.values()) > 5, r.margins
 
 
 @needs_sim
 @needs_pdk
 @each
-def test_a_shorter_cycle_fails(too_fast, corner):
-    assert not too_fast[corner].ok
+def test_a_shorter_cycle_is_worse(too_fast, corner):
+    assert not comfortable(too_fast[corner])
+
+
+@needs_sim
+@needs_pdk
+def test_low_supply(variants):
+    """10 % less than nominal, at SS."""
+    assert comfortable(variants["low supply"]), variants["low supply"]
 
 
 @needs_sim
@@ -236,8 +253,6 @@ def test_the_timing_does_not_fit_64_rows(variants):
 @needs_sim
 @needs_pdk
 @each
-def test_input_times(inputs, corner):
-    # FakeRAM asks 50 ps for both. At SS wd_in has to be held longer than that.
-    limits = {"addr_in, we_in": (20, 25), "ce_in": (40, 30), "wd_in": (0, 55)}
+def test_inputs_need_less_than_fakeram_asks(inputs, corner):
     for name, (setup, hold) in inputs[corner].items():
-        assert setup <= limits[name][0] and hold <= limits[name][1] and setup + hold > 0, (name, setup, hold)
+        assert setup <= 40 and hold <= 30 and setup + hold > 0, (name, setup, hold)

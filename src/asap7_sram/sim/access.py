@@ -29,7 +29,7 @@ from . import ngspice, path
 # Wires of the control logic, in um, all 18 nm wide on M2 or M3. Guesses until it has a layout.
 LOCAL = 1.0  # every net between two of its cells
 TO_LINES = 1.5  # from the control logic to the end of each line that runs into the blocks
-TO_DATA = 1.5  # from the clock buffer to the first data register
+TO_DATA = 1.5  # from the clock pin to the first data register
 BIT = MUX * 0.216  # the clock's way past one bit
 # fF per um by level: an average signal wire in the ASAP7 platform of OpenROAD-flow-scripts (setRC.tcl), times
 # what process.py makes of the same capacitance tables
@@ -122,6 +122,11 @@ class _Deck:
         for a, b in zip(nodes, nodes[1:]):
             self.wire(a, b, ohm, fF)
 
+    def clock(self, n_bits: int) -> None:
+        """clk to the data registers of all bits, at the nodes ck_0, ck_1, ..."""
+        self.routed("clk", "ck", TO_DATA)
+        self.ladder("ck", "ck", n_bits, BIT * per_um(process(self.level).m123, 18), BIT * ROUTED[self.level])
+
     def source(self, name: str, points: list[tuple[float, float]]) -> None:
         self.add(f"v{name} {name} 0 pwl({' '.join(f'{t:.6g}p {self.vdd * v:.6g}' for t, v in points)})")
 
@@ -160,8 +165,7 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
             d.ladder(p, p, rows, v["bl_ohm"], v[kind])
         else:
             d.ladder(p, p, n_bits, MUX * v["wl_ohm"], v[kind])
-    d.routed("ck", "ckd", TO_DATA)
-    d.ladder("ckd", "ck", n_bits, BIT * per_um(process(d.level).m123, 18), BIT * ROUTED[d.level])
+    d.clock(n_bits)
 
     # --- rows. XA and XB arrive from the last row's side ---------------------------------------
     real = (0, rows - 1)
@@ -392,14 +396,10 @@ def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7, step: floa
     n.add("DFFHQNx1", "qn", "ck", "d")
     r = control.Netlist("resettable", ("ck", "d", "qn"))
     r.add("DFFASRHQNx1", "qn", CLK="ck", D="d", RESETn="VDD", SETn="VDD")
-    tree = control.Netlist("tree", ("clk", "ck"))
-    tree.add("BUFx4f", "ck", "clk")
     d = _Deck(vdd, level)
-    d.add(control.spice_cells(n, r, tree, extracted=level != "low"), n.spice(), r.spice(), tree.spice())
+    d.add(control.spice_cells(n, r, extracted=level != "low"), n.spice(), r.spice())
     d.source("clk", [(0, 0), (90, 0), (110, 1), (190, 1), (210, 0), (edge - SLEW / 2, 0), (edge + SLEW / 2, 1)])
-    d.x("tree", "clk", "ck")
-    d.routed("ck", "ckd", TO_DATA)
-    d.ladder("ckd", "ck", n_bits, BIT * per_um(process(level).m123, 18), BIT * ROUTED[level])
+    d.clock(n_bits)
     for b in range(n_bits):
         d.x("plain", f"ck_{b}", "vss", f"load{b}")
     # copies of the clock without load, so that they can drive as many registers as needed
