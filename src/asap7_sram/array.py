@@ -85,8 +85,8 @@ def array(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, dumm
     for r in range(rows):
         _label(layout, top, "m1", x0 + bitcell.WIDTH * (r + dummies + 0.5), 20, f"WL{r}")
     for c in range(cols):
-        for net in ("BL", "BLB"):
-            y = y0 + _rail_y(bitcell, c + dummies, bitcell.RAILS[net][0])
+        for net in ("BL", "BLB"):  # named as if column 0 were not mirrored, like the blocks next to it
+            y = y0 + bitcell.HEIGHT * dummies + _rail_y(bitcell, c, bitcell.RAILS[net][0])
             _label(layout, top, "m2", 10, y, f"{net}{c}")
     for net, x in bitcell.STRAPS.items():
         for xs in (x0 + x, x1 - x):

@@ -3,7 +3,7 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, render, tech
+from . import array, config, geom, macro, render, tech
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .sim import margins, models, path
@@ -11,6 +11,19 @@ from .verify import drc, lvs
 
 # A bare tile has no well taps; `asram array` does, and must pass every rule.
 PENDING_RULES = {"ACTIVE.LUP.1"}
+
+
+def _check(gds, layout, top, devices, pins) -> int:
+    """DRC and LVS of a finished layout, side by side: DRC runs in a klayout process of its own."""
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(drc.run, gds)
+        res = lvs.check(layout, top, devices, pins)
+        markers = pending.result()
+    print(f"DRC, outline included: {drc.summary(markers)}")
+    print(f"LVS, wells and substrate included: {'match' if res.match else 'MISMATCH'}")
+    for line in res.log[:20]:
+        print(f"  {line}")
+    return int(bool(markers) or not res.match)
 
 
 def cmd_bitcell(args) -> int:
@@ -50,13 +63,7 @@ def cmd_array(args) -> int:
           f"{share:.0%} of the area is used bitcells")
     print(f"  wrote {gds}")
 
-    markers = drc.run(gds)
-    print(f"DRC, whole array: {drc.summary(markers)}")
-    res = lvs.check(ly, top, *reference_devices(cell, args.rows, args.cols, args.dummies, args.dummies))
-    print(f"LVS, wells and substrate included: {'match' if res.match else 'MISMATCH'}")
-    for line in res.log[:20]:
-        print(f"  {line}")
-    return int(bool(markers) or not res.match)
+    return _check(gds, ly, top, *reference_devices(cell, args.rows, args.cols, args.dummies, args.dummies))
 
 
 def cmd_block(args) -> int:
@@ -66,13 +73,17 @@ def cmd_block(args) -> int:
     gds = geom.write_gds(ly, top, config.BUILD / f"{top.name}.gds")
     box = top.dbbox(ly.layer(*tech.LAYERS["boundary"]))
     print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um\n  wrote {gds}")
-    markers = drc.run(gds)
-    print(f"DRC, whole block: {drc.summary(markers)}")
-    res = lvs.check(ly, top, *periphery.reference_devices(block, args.units))
-    print(f"LVS, wells and substrate included: {'match' if res.match else 'MISMATCH'}")
-    for line in res.log[:20]:
-        print(f"  {line}")
-    return int(bool(markers) or not res.match)
+    return _check(gds, ly, top, *periphery.reference_devices(block, args.units))
+
+
+def cmd_datapath(args) -> int:
+    cell = BITCELLS[args.cell]
+    ly = geom.new_layout()
+    top = macro.datapath(ly, cell, args.rows, args.cols)
+    gds = geom.write_gds(ly, top, config.BUILD / f"{top.name}.gds")
+    box = top.dbbox(ly.layer(*tech.LAYERS["boundary"]))
+    print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um, {args.rows * args.cols} bits\n  wrote {gds}")
+    return _check(gds, ly, top, *macro.reference(cell, args.rows, args.cols))
 
 
 def cmd_margins(args) -> int:
@@ -141,6 +152,7 @@ def main(argv=None) -> int:
     for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
                            ("array", cmd_array, "build a finished array, then run DRC and LVS"),
                            ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
+                           ("datapath", cmd_datapath, "build an array with all its circuits, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("path", cmd_path, "simulate a read and a write through all circuits"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
@@ -157,9 +169,10 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=6)
         if fn is cmd_array:
             p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
-        if fn is cmd_path:
+        if fn in (cmd_path, cmd_datapath):
             p.add_argument("--rows", type=int, default=16)
             p.add_argument("--cols", type=int, default=32)
+        if fn is cmd_path:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):
             p.add_argument("--vdd", type=float, default=0.7)

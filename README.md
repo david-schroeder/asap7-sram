@@ -3,16 +3,16 @@
 A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD-Project/asap7)
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
-**Status:** finished bitcell arrays exist. The circuits around them are designed and simulated,
-but not drawn, and there is no macro yet.
+**Status:** arrays with all the circuits around them exist, from the predecoded address to the sense
+amplifiers. Control logic, output latches and address predecoders are missing, so there is no macro yet.
 
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
-| Example | 64 × 32 bits in 7.45 × 7.45 µm, 86 % of it used bitcells |
-| DRC | whole arrays clean, outline included, checked up to 64 × 32 |
-| LVS | whole arrays match, wells and substrate included, checked up to 64 × 32 |
+| Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
+| DRC | arrays with all circuits clean, outline included, checked up to 64 × 32 |
+| LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 32 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
 
 ## Setup
@@ -31,6 +31,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
 asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
+asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 64 rows
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram render     # pictures of the cell
@@ -44,7 +45,7 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 1. ~~Scaffold and 1-1-1 bitcell~~
 2. ~~LVS, validated on the PDK's standard cells~~
 3. ~~Array with dummy, edge and well-tap cells~~
-4. Periphery on the bitcell pitch: wordline driver and decoder, precharge, column mux, sense amp, write driver
+4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
 5. First macro: 64 × 8, 4:1 column mux
 6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts
 

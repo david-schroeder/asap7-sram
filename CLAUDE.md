@@ -6,6 +6,7 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 - `.venv/bin/asram bitcell` builds the bitcell and a tile and runs DRC and LVS
 - `.venv/bin/asram array --rows 16 --cols 32` does the same for a finished array
 - `.venv/bin/asram block precharge --units 8` does the same for a block next to the array
+- `.venv/bin/asram datapath --rows 16 --cols 32` does the same for an array with all its circuits
 - The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions

@@ -82,9 +82,8 @@ def chain():
     for part, px, py in parts:
         at = kdb.Trans(kdb.Vector(geom.dbu(px), geom.dbu(py)))
         top.insert(kdb.CellInstArray(part.cell_index(), at))
-        # LVS only reads the labels of the top cell. The blocks name the bitlines, on M2, because the array
-        # calls BL what the blocks call BLB when it has an odd number of dummy columns.
-        for m in ("m1", "m3") if part is core else ("m1", "m2", "m3", "m4"):
+        # LVS only reads the labels of the top cell. The bitlines are named by the array and the blocks.
+        for m in ("m1", "m2", "m3", "m4"):
             li = ly.layer(tech.LAYERS[m][0], tech.LABEL_DATATYPE)
             for s in part.shapes(li).each(kdb.Shapes.STexts):
                 top.shapes(li).insert(s.text.transformed(at))
