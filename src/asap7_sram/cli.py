@@ -3,7 +3,7 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, macro, render, tech
+from . import array, config, geom, macro, macro_layout, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .sim import margins, models, path
@@ -86,6 +86,22 @@ def cmd_datapath(args) -> int:
     return _check(gds, ly, top, *macro.reference(cell, args.rows, args.cols))
 
 
+def cmd_macro(args) -> int:
+    cell = BITCELLS[args.cell]
+    ly = geom.new_layout()
+    built = macro_layout.build(ly, cell, args.rows, args.cols, folder=config.BUILD / "openroad")
+    gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
+    print(f"{built.cell.name}: {built.plan.width / 1000:.3f} x {built.plan.height / 1000:.3f} um, "
+          f"standard cells fill {built.fill:.0%} of their rows")
+    for old, new in macro_layout.replaced(args.rows).items():
+        print(f"  {new} instead of {old}, which breaks a design rule")
+    wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
+    described = macro_layout.description(built)
+    print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
+    print(f"  the views are not for use: {described.made_up} is made up")
+    return _check(gds, ly, built.cell, *macro_layout.reference(built, cell))
+
+
 def cmd_margins(args) -> int:
     fins = BITCELLS[args.cell].FINS
     print(f"PU:PG:PD {fins}, {args.vdd} V, 27 C, no mismatch")
@@ -153,6 +169,7 @@ def main(argv=None) -> int:
                            ("array", cmd_array, "build a finished array, then run DRC and LVS"),
                            ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
                            ("datapath", cmd_datapath, "build an array with all its circuits, then run DRC and LVS"),
+                           ("macro", cmd_macro, "build a macro with control logic and pins, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("path", cmd_path, "simulate a read and a write through all circuits"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
@@ -169,7 +186,7 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=6)
         if fn is cmd_array:
             p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
-        if fn in (cmd_path, cmd_datapath):
+        if fn in (cmd_path, cmd_datapath, cmd_macro):
             p.add_argument("--rows", type=int, default=16)
             p.add_argument("--cols", type=int, default=32)
         if fn is cmd_path:
