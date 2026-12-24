@@ -5,6 +5,7 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 ## Commands
 - `.venv/bin/asram bitcell` builds the bitcell and a tile and runs DRC and LVS
 - `.venv/bin/asram array --rows 16 --cols 32` does the same for a finished array
+- `.venv/bin/asram block precharge --units 8` does the same for a block next to the array
 - The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions
@@ -13,6 +14,7 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
   and an array *row* is a vertical stripe.
 - SRAM cell edges sit on a fin centre. Moving them between fins breaks the pull-up spacing.
 - Bitcells follow the contract in `cells/bitcell.py`, so arrays and periphery can take any of them.
+- Blocks next to the array follow the contract in `cells/periphery.py` and match the netlists in `circuits.py`.
 - Shapes on a cell edge are drawn in full, crossing the edge, and coincide with the mirrored neighbour's.
 
 ## Checks

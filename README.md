@@ -3,7 +3,8 @@
 A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD-Project/asap7)
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
-**Status:** finished bitcell arrays exist. There are no row or column circuits and no macro yet.
+**Status:** finished bitcell arrays exist. The circuits around them are designed and simulated,
+but not drawn, and there is no macro yet.
 
 | | |
 |---|---|
@@ -29,6 +30,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
 asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
+asram block precharge --units 8   # the same for a block next to the array
 asram margins    # read, hold and write margins at each corner
 asram render     # pictures of the cell
 pytest
@@ -50,8 +52,9 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 - `decks/asap7.drc` is a corrected copy of the OpenROAD-flow-scripts deck; the changes are listed at its
   top. `tests/test_deck.py` shows that it catches violations of 63 rules on the layers drawn so far. It does
   not cover the whole design rule manual, and it is not the official Calibre deck.
-- The standard cells are compared without wells, because they contain no taps. 7 of the 273 standard cells with netlists do not match, because
-  the PDK orders series transistors differently in layout and netlist.
+- The standard cells are compared without wells, because they contain no taps. For 21 of
+  the 273 with netlists, layout and netlist differ inside the PDK itself: 20 order the transistors or inputs
+  of a series stack differently, and one spells two pin names differently.
 - The PDK's transistor cards are for BSIM-CMG 107 and run here on version 111. On-current at TT is
   6 to 9 % below the ASAP7 paper.
 - There is no parasitic extraction yet, so nothing here says how fast an array is.

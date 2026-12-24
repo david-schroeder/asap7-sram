@@ -76,7 +76,7 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = (),
     l2n = kdb.LayoutToNetlist(kdb.RecursiveShapeIterator(layout, top, []))
     lay = {n: l2n.make_layer(layout.layer(*ld), n) for n, ld in tech.LAYERS.items()}
     text = {}
-    for m in ("m1", "m2", "m3"):
+    for m in ("m1", "m2", "m3", "m4"):
         gds = tech.LAYERS[m][0]
         # our own labels sit on the label datatype, the standard cells' on the pin datatype
         text[m] = [l2n.make_text_layer(layout.layer(gds, dt), f"{m}_text{dt}")
@@ -110,7 +110,7 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = (),
             extractor = kdb.DeviceExtractorMOS4Transistor if bulk else kdb.DeviceExtractorMOS3Transistor
             l2n.extract_devices(extractor(f"{t}mos_{name}"), layers)
 
-    for layer in [*sds, gate, *(lay[n] for n in ("sdt", "lisd", "lig", "v0", "m1", "v1", "m2", "v2", "m3"))]:
+    for layer in [*sds, gate, *(lay[n] for n in ("sdt", "lisd", "lig", "v0", "m1", "v1", "m2", "v2", "m3", "v3", "m4"))]:
         l2n.connect(layer)
     pairs = [(sd, lay["sdt"]) for sd in sds]
     if bulk:
@@ -121,7 +121,8 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = (),
         l2n.connect_global(ptap, "SUBSTRATE")
     pairs += [(lay[a], lay[b]) for a, b in (
         ("sdt", "lisd"), ("lisd", "lig"), ("lisd", "v0"), ("lig", "v0"), ("v0", "m1"),
-        ("m1", "v1"), ("v1", "m2"), ("m2", "v2"), ("v2", "m3"))]
+        ("m1", "v1"), ("v1", "m2"), ("m2", "v2"), ("v2", "m3"),
+        ("m3", "v3"), ("v3", "m4"))]
     pairs.append((gate, lay["lig"]))
     pairs += [(lay[m], t) for m, ts in text.items() for t in ts]
     for a, b in pairs:
@@ -219,7 +220,10 @@ def _merge_folded_stacks(ckt: kdb.Circuit) -> None:
             return
 
 
-def compare(layout_nl: kdb.Netlist, ref: kdb.Netlist) -> Result:
+def compare(layout_nl: kdb.Netlist, ref: kdb.Netlist, pins: bool = True) -> Result:
+    """With pins=True every pin of the reference must be the net labelled with that name."""
+    if not any(next(ckt.each_device(), None) for ckt in layout_nl.each_circuit()):
+        return Result(False, layout_nl, ref, ["no devices found in the layout"])
     a, b = layout_nl.dup(), ref.dup()
     for nl in (a, b):
         nl.combine_devices()
@@ -239,8 +243,17 @@ def compare(layout_nl: kdb.Netlist, ref: kdb.Netlist) -> Result:
                                    + kdb.EqualDeviceParameters(da.parameter_id("L"), 0.0005, 0))
             cmp.same_device_classes(da, db)
     cmp.same_circuits(ca, cb)
-    ok = cmp.compare(a, b)
-    if ok and not sum(1 for _ in ca.each_device()):
-        ok = False
-        log.lines.append("no devices found in the layout")
+    # Without this a layout with BL and BLB swapped would match, because the circuit is symmetric.
+    named = {n: net for net in ca.each_net() for n in net.name.split(",") if n}
+    missing = []
+    for pin in cb.each_pin():
+        net = cb.net_for_pin(pin.id())
+        if not pins:
+            break
+        if pin.name() in named:
+            cmp.same_nets(ca, cb, named[pin.name()], net, True)
+        elif net is not None:
+            missing.append(pin.name())
+    ok = cmp.compare(a, b) and not missing
+    log.lines += [f"pin: no net in the layout is labelled {n}" for n in missing]
     return Result(ok, a, b, log.lines)

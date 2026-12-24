@@ -3,7 +3,7 @@ import argparse
 import sys
 
 from . import array, config, geom, render, tech
-from .cells import BITCELLS
+from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .sim import margins, models
 from .verify import drc, lvs
@@ -59,6 +59,23 @@ def cmd_array(args) -> int:
     return int(bool(markers) or not res.match)
 
 
+def cmd_block(args) -> int:
+    block = load_block(args.name)
+    ly = geom.new_layout()
+    top = block.build(ly, args.units)
+    gds = geom.write_gds(ly, top, config.BUILD / f"{top.name}.gds")
+    box = top.dbbox(ly.layer(*tech.LAYERS["boundary"]))
+    print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um\n  wrote {gds}")
+    markers = drc.run(gds)
+    print(f"DRC, whole block: {drc.summary(markers)}")
+    ref = lvs.reference(top.name, *periphery.reference_devices(block, args.units), bulk=True)
+    res = lvs.compare(lvs.extract(ly, top, bulk=True), ref)
+    print(f"LVS with wells and substrate: {'match' if res.match else 'MISMATCH'}")
+    for line in res.log[:20]:
+        print(f"  {line}")
+    return int(bool(markers) or not res.match)
+
+
 def cmd_margins(args) -> int:
     fins = BITCELLS[args.cell].FINS
     print(f"PU:PG:PD {fins}, {args.vdd} V, 27 C, no mismatch")
@@ -95,12 +112,16 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(required=True)
     for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
                            ("array", cmd_array, "build a finished array, then run DRC and LVS"),
+                           ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
                            ("fetch-models", cmd_fetch_models, "download and compile BSIM-CMG")):
         p = sub.add_parser(name, help=text)
         p.set_defaults(fn=fn)
-        if fn is not cmd_fetch_models:
+        if fn is cmd_block:
+            p.add_argument("name", choices=list(BLOCKS))
+            p.add_argument("--units", type=int, default=8, help="rows or columns")
+        elif fn is not cmd_fetch_models:
             p.add_argument("--cell", choices=sorted(BITCELLS), default="111")
         if fn in (cmd_bitcell, cmd_array):
             p.add_argument("--rows", type=int, default=8)

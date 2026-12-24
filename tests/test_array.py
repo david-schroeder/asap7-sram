@@ -1,10 +1,9 @@
 """Finished arrays must pass every DRC rule, outline included, and match their netlist down to the
 wells and the substrate."""
-import klayout.db as kdb
 import pytest
-from conftest import needs_klayout
+from conftest import needs_klayout, without
 
-from asap7_sram import array, geom, tech
+from asap7_sram import array, geom
 from asap7_sram.cells import BITCELLS
 from asap7_sram.cells.bitcell import reference_devices
 from asap7_sram.verify import drc, lvs
@@ -15,18 +14,6 @@ CELL = BITCELLS["111"]
 def matches(ly, top, bitcell, rows, cols, dummies):
     ref = lvs.reference(top.name, *reference_devices(bitcell, rows, cols, dummies, dummies), bulk=True)
     return lvs.compare(lvs.extract(ly, top, bulk=True), ref).match
-
-
-def without(ly, top, layer, *rects):
-    """Flat copy of `top` with `layer` removed inside the given rectangles (nm, array coordinates)."""
-    copy, cell = lvs.flat_copy(ly, top)
-    shapes = cell.shapes(copy.layer(*tech.LAYERS[layer]))
-    before = kdb.Region(shapes)
-    after = before - kdb.Region([kdb.Box(*map(geom.dbu, r)) for r in rects])
-    assert not rects or not (before ^ after).is_empty(), "nothing removed"
-    shapes.clear()
-    shapes.insert(after)
-    return copy, cell
 
 
 @pytest.mark.parametrize("rows,cols,dummies", [(2, 2, 0), (4, 2, 1), (16, 8, 1), (4, 4, 2)])

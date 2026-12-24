@@ -9,6 +9,10 @@ from asap7_sram.verify import drc, lvs
 # The PDK's layout and netlist put the transistors of a series stack in a different order.
 # Same logic, but a different circuit, so LVS rightly objects.
 SERIES_ORDER_DIFFERS = {"SDFLx1", "SDFLx2", "SDFLx3", "OAI221xp5", "AOI211xp5", "A2O1A1O1Ixp25", "OAI21x1"}
+# These only differ in which input drives which transistor of a stack. Without looking at pin names they
+# match. The flip-flop's layout spells RESETn and SETn with a capital N.
+INPUT_ORDER_DIFFERS = {"AND4x1", "AO21x1", "AO21x2", "AOI32xp33", "DFFASRHQNx1", "FAx1", "OAI31xp33",
+                       "OAI31xp67", "OAI322xp33", "OAI32xp33", "OAI33xp33", "OR2x6", "XNOR2x1", "XOR2x2"}
 NO_NETLIST = {"TAPCELL", "TAPCELL_WITH_FILLER", "FILLER", "FILLERxp5"}
 
 
@@ -24,17 +28,19 @@ def test_lvs_agrees_with_pdk_netlists(vt):
     ly = library(vt)
     cdl = lvs.read_cdl(config.STDCELL / "CDL" / "LVS" / f"asap7sc7p5t_28_{vt}.cdl")
     suffix = f"_ASAP7_75t_{vt}"
-    differ, missing = set(), set()
+    differ, order_differs, missing = set(), set(), set()
     for cell in ly.top_cells():
         name = cell.name.removesuffix(suffix)
         if cell.name not in cdl:
             missing.add(name)
             continue
         ref = lvs.reference(cell.name, *cdl[cell.name])
-        if not lvs.compare(lvs.extract(ly, cell, ("VDD", "VSS")), ref).match:
-            differ.add(name)
+        got = lvs.extract(ly, cell, ("VDD", "VSS"))
+        if not lvs.compare(got, ref).match:
+            (order_differs if lvs.compare(got, ref, pins=False).match else differ).add(name)
     assert missing == NO_NETLIST
     assert differ == SERIES_ORDER_DIFFERS
+    assert order_differs == INPUT_ORDER_DIFFERS
 
 
 @needs_pdk
