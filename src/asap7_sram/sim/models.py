@@ -7,6 +7,7 @@ version 111.2.1, not 107: at TT, on-current comes out 6 to 9 % below the ASAP7 p
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 from .. import config
@@ -46,14 +47,22 @@ def available() -> bool:
                 and config.find_tool("ngspice") and config.find_tool("openvaf"))
 
 
+def _partial(out: Path) -> Path:
+    """Name to write `out` under before renaming it, so that simulations running at the same time never
+    see half a file."""
+    return out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}")
+
+
 def osdi() -> Path:
     out = config.BUILD / "models" / "bsimcmg.osdi"
     if not out.exists():
         if not _source().exists():
             raise FileNotFoundError("BSIM-CMG source missing; run `asram fetch-models`")
         out.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([config.tool("openvaf"), str(_source()), "-o", str(out)],
+        partial = _partial(out)
+        subprocess.run([config.tool("openvaf"), str(_source()), "-o", str(partial)],
                        check=True, capture_output=True, timeout=300)
+        partial.replace(out)
     return out
 
 
@@ -66,6 +75,10 @@ def cards(corner: str) -> Path:
     text = re.sub(rf"\b({'|'.join(_DROPPED)})\s*=\s*\S+", "", text)
     lines = [ln for ln in text.splitlines() if ln.strip(" +") and not ln.startswith("*")]
     out = config.BUILD / "models" / f"{corner}.lib"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines) + "\n")
+    text = "\n".join(lines) + "\n"
+    if not out.exists() or out.read_text() != text:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        partial = _partial(out)
+        partial.write_text(text)
+        partial.replace(out)
     return out

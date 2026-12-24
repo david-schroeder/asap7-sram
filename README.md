@@ -32,6 +32,7 @@ asram bitcell    # build the bitcell and a tile, run DRC and LVS
 asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
 asram margins    # read, hold and write margins at each corner
+asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram render     # pictures of the cell
 pytest
 ```
@@ -57,7 +58,8 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
   of a series stack differently, and one spells two pin names differently.
 - The PDK's transistor cards are for BSIM-CMG 107 and run here on version 111. On-current at TT is
   6 to 9 % below the ASAP7 paper.
-- There is no parasitic extraction yet, so nothing here says how fast an array is.
+- There is no parasitic extraction yet. `asram path` uses estimated wire
+  loads and an assumed 30 mV offset in the sense amplifier, so its delays are optimistic.
 
 ## Licence
 

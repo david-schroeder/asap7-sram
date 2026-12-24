@@ -17,14 +17,10 @@ CASES = {
 
 @pytest.fixture(scope="module")
 def results():
-    # Corners run side by side, but only one simulation each: ngspice.run rewrites the corner's model file.
     models.osdi()
-
-    def corner(name):
-        return {(case, name, bit): run(name, bit) for case, run in CASES.items() for bit in (0, 1)}
-
-    with ThreadPoolExecutor(3) as pool:
-        return {k: v for part in pool.map(corner, models.CORNERS) for k, v in part.items()}
+    runs = [(case, corner, bit) for case in CASES for corner in models.CORNERS for bit in (0, 1)]
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(runs, pool.map(lambda r: CASES[r[0]](*r[1:]), runs)))
 
 
 each = pytest.mark.parametrize("corner,bit", [(c, b) for c in models.CORNERS for b in (0, 1)])

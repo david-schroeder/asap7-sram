@@ -2,7 +2,7 @@ import pytest
 from conftest import needs_sim
 
 from asap7_sram.cells import BITCELLS
-from asap7_sram.sim import margins, ngspice
+from asap7_sram.sim import margins, models, ngspice
 
 
 def test_snm_of_ideal_inverters_is_half_the_supply():
@@ -32,3 +32,11 @@ def test_bitcell_holds_reads_and_writes(corner):
         m = margins.analyse(cell.FINS, corner)
         assert m.hold_snm > m.read_snm > 100
         assert m.write_trip is not None and m.write_trip > 100
+
+
+@needs_sim
+def test_model_file_is_left_alone_when_it_is_right():
+    """Simulations run side by side, so rewriting it would pull it out from under another one."""
+    before = models.cards("TT").stat()
+    after = models.cards("TT").stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

@@ -111,7 +111,6 @@ def cmd_path(args) -> int:
     print(f"{args.rows} rows x {args.cols} columns, {args.vdd} V, 27 C, estimated wires, "
           f"{1000 * path.OFFSET:.0f} mV assumed offset in the sense amplifier")
     models.osdi()
-    # One simulation at a time per corner: ngspice.run rewrites the corner's model file every time.
     with ThreadPoolExecutor(len(models.CORNERS)) as pool:
         results = list(pool.map(lambda c: _path_report(args, c), models.CORNERS))
     for _, lines in results:
