@@ -3,15 +3,16 @@
 A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD-Project/asap7)
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
-**Status:** arrays with all the circuits around them exist, from the predecoded address to the sense
-amplifiers. Control logic, output latches and address predecoders are designed and simulated
-as a netlist, but not drawn, so there is no macro yet.
+**Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
+is clean and matches its netlist, but it has not been simulated with its real wires yet. The timing and power in
+its views are made up and marked so. Do not use it in a design.
 
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
+| Macro | 64 words × 8 bits: 5.56 × 9.73 µm |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
@@ -33,6 +34,7 @@ asram bitcell    # build the bitcell and a tile, run DRC and LVS
 asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 64 rows
+asram macro      # the finished 64 × 8 macro with its views, run DRC and LVS (needs OpenROAD)
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram extract datapath   # wire and contact resistance and capacitance of a layout
@@ -49,9 +51,11 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 2. ~~LVS, validated on the PDK's standard cells~~
 3. ~~Array with dummy, edge and well-tap cells~~
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
-5. First macro: 64 × 8, 4:1 column mux
-6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, but have
-   no real macro to describe yet)
+5. First macro: 64 × 8, 4:1 column mux (drawn, to be simulated with its wires)
+6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, real timing
+   and power numbers are missing)
+7. Larger and faster macros: words split over several arrays, 128 rows, write masks, other column muxes, and one
+   read plus one write per cycle
 
 ## Limits of the checks
 
