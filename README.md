@@ -4,7 +4,8 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** arrays with all the circuits around them exist, from the predecoded address to the sense
-amplifiers. Control logic, output latches and address predecoders are missing, so there is no macro yet.
+amplifiers. Control logic, output latches and address predecoders are designed and simulated
+as a netlist, but not drawn, so there is no macro yet.
 
 | | |
 |---|---|
