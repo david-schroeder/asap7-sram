@@ -19,7 +19,7 @@ from asap7_sram import config, geom, macro as macros, tech
 from asap7_sram.cells import BITCELLS
 from asap7_sram.views import SUPPLIES, Macro, Pin, Power, Timing, check, lef, liberty, verilog, write
 
-ORFS = Path(os.environ.get("ORFS", Path.home() / "work" / "tools" / "ORFS")) / "flow" / "platforms" / "asap7"
+ORFS = config.ORFS / "flow" / "platforms" / "asap7"
 needs_orfs = pytest.mark.skipif(not ORFS.exists(), reason="OpenROAD-flow-scripts not found, set ORFS")
 
 
@@ -166,22 +166,12 @@ def lef_rects(text, layer):
     return pins, blocked
 
 
-@pytest.mark.parametrize("layer", ["m1", "m2", "m3", "m4"])
-def test_lef_covers_all_metal_of_the_layout(demo, files, layer):
-    m, ly, cell = demo
-    pins, blocked = lef_rects(files[".lef"].read_text(), layer.upper())
-    assert all(v % 1 == 0 for r in blocked for v in r)
-    offered = kdb.Region([kdb.Box(*map(geom.dbu, r)) for rs in pins.values() for r in rs])
-    blocked = kdb.Region([kdb.Box(*map(geom.dbu, r)) for r in blocked])
-    metal = kdb.Region(cell.begin_shapes_rec(ly.layer(*tech.LAYERS[layer]))).merged()
-    outline = kdb.Region(kdb.Box(0, 0, geom.dbu(m.width), geom.dbu(m.height)))
-    assert (metal - offered - blocked).is_empty() and not (metal - offered).is_empty()
-    assert (blocked - outline).is_empty() and (blocked & offered).is_empty()
-    # Whatever is blocked without metal is a gap narrower than a wire and its spacing, or rounding
-    reach = geom.dbu(37 if layer == "m4" else 28)
-    assert (blocked - metal.sized(reach)).is_empty()
-    # and no blanket: most of M4, and some of every layer, stays free
-    assert blocked.merged().area() < (0.2 if layer == "m4" else 0.95) * outline.area()
+def test_lef_blocks_the_whole_macro(demo, files):
+    m, *_ = demo
+    for layer in ("M1", "M2", "M3", "M4"):
+        pins, blocked = lef_rects(files[".lef"].read_text(), layer)
+        assert blocked == [[0, 0, m.width, m.height]]
+        assert pins == ({p.name: [list(r) for r in p.shapes] for p in m.pins} if layer == "M4" else {})
 
 
 @pytest.mark.parametrize("layer,rect,message", [

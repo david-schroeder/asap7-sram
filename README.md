@@ -38,7 +38,8 @@ asram render     # pictures of the cell
 pytest
 ```
 
-Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPENVAF`.
+Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPENVAF`. Set `ORFS` to an
+OpenROAD-flow-scripts checkout to test the views against it.
 
 ## Roadmap
 
@@ -47,7 +48,8 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 3. ~~Array with dummy, edge and well-tap cells~~
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
 5. First macro: 64 × 8, 4:1 column mux
-6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts
+6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, but have
+   no real macro to describe yet)
 
 ## Limits of the checks
 

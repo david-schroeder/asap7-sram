@@ -10,6 +10,10 @@ DRC_DECK = REPO / "decks" / "asap7.drc"
 ASAP7 = Path(os.environ.get("ASAP7_ROOT", Path.home() / "asap7"))
 PDK = ASAP7 / "asap7_pdk_r1p7"
 STDCELL = ASAP7 / "asap7sc7p5t_28"
+# OpenROAD-flow-scripts, only used to check the views of a macro against it
+ORFS = Path(os.environ.get("ORFS") or next(
+    (p for p in (Path.home() / "OpenROAD-flow-scripts", Path.home() / "work" / "tools" / "ORFS") if p.exists()),
+    Path.home() / "OpenROAD-flow-scripts"))
 
 _TOOLS = {
     "klayout": ("KLAYOUT", []),

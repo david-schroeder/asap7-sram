@@ -1,21 +1,24 @@
-"""LEF abstract of a macro: outline, pins, and what the layout leaves for the router on M1 to M4."""
+"""LEF abstract of a macro: outline, pins and obstructions.
+
+M1 to M4 are blocked over the whole macro, as in FakeRAM. Most of M4 is empty, but a wire of the router there
+would couple into bitlines and wordlines, and the timing in the Liberty file does not know about it. The
+blocks run over the pins too; OpenROAD still reaches those. With the pins cut out it finds end-of-line
+violations between a pin and the block next to it."""
 import klayout.db as kdb
 
 from .. import tech
 from ..geom import dbu
 from . import SUPPLIES, Macro, check
 
-# Width of a wire plus its spacing on both sides. A gap below this cannot be used, so it counts as blocked.
-_CHANNEL = {"m1": 18 + 2 * 18, "m2": 18 + 2 * 18, "m3": 18 + 2 * 18, "m4": 24 + 2 * 24}
+_LAYERS = ("m1", "m2", "m3", "m4")
 _ABOVE = ("v4", "m5")  # the power grid and the router use these over the macro
-_NM = dbu(1)
 
 
 def text(macro: Macro, layout: kdb.Layout, cell: kdb.Cell) -> str:
     """LEF of the macro. The layout must have the outline and, under every pin, metal with the pin's name on
     it as a label. LVS checks the nets by the same labels."""
     check(macro)
-    metal = {m: _shapes(layout, cell, m) for m in (*_CHANNEL, *_ABOVE)}
+    metal = {m: _shapes(layout, cell, m) for m in (*_LAYERS, *_ABOVE)}
     _check_layout(macro, layout, cell, metal)
 
     lines = [f"# {line}" for line in macro.header()]
@@ -36,11 +39,8 @@ def text(macro: Macro, layout: kdb.Layout, cell: kdb.Cell) -> str:
         lines += ["    PORT", "      LAYER M4 ;", *(f"      RECT {_rect(r)} ;" for r in shapes[name]),
                   "    END", f"  END {name}"]
     lines.append("  OBS")
-    pins = _region(r for p in macro.pins for r in p.shapes)
-    for layer in _CHANNEL:
-        rects = _blocked(metal[layer], pins if layer == "m4" else kdb.Region(), macro, _CHANNEL[layer])
-        if rects:
-            lines += [f"    LAYER {layer.upper()} ;", *(f"    RECT {_rect(r)} ;" for r in rects)]
+    everything = _rect((0, 0, macro.width, macro.height))
+    lines += [line for layer in _LAYERS for line in (f"    LAYER {layer.upper()} ;", f"    RECT {everything} ;")]
     lines += ["  END", f"END {macro.name}", "", "END LIBRARY", ""]
     return "\n".join(lines)
 
@@ -98,21 +98,3 @@ def _check_layout(macro: Macro, layout: kdb.Layout, cell: kdb.Cell, metal: dict[
 
 def _on(region: kdb.Region, at: kdb.Point | kdb.Vector) -> bool:
     return not (region & kdb.Region(kdb.Box(at.x - 1, at.y - 1, at.x + 1, at.y + 1))).is_empty()
-
-
-def _blocked(metal: kdb.Region, pins: kdb.Region, macro: Macro, channel: float) -> list[tuple[float, ...]]:
-    """Rectangles that cover the metal outside the pins and the gaps in it that no wire fits into, rounded
-    outwards to the 1 nm grid of the LEF."""
-    half = dbu(channel) // 2 - 1
-    metal = metal - pins
-    grid = kdb.Region()
-    for b in _boxes(metal.sized(half).merged().sized(-half) + metal):
-        grid.insert(kdb.Box(b.left // _NM * _NM, b.bottom // _NM * _NM,
-                            -(-b.right // _NM) * _NM, -(-b.top // _NM) * _NM))
-    boxes = _boxes(grid & kdb.Region(kdb.Box(0, 0, dbu(macro.width), dbu(macro.height))))
-    return [tuple(v / _NM for v in (b.left, b.bottom, b.right, b.top)) for b in boxes]
-
-
-def _boxes(region: kdb.Region) -> list[kdb.Box]:
-    boxes = [p.bbox() for p in region.merged().decompose_trapezoids_to_region().each()]
-    return sorted(boxes, key=lambda b: (b.bottom, b.left))
