@@ -6,6 +6,7 @@
 #   * SRAM.LISD.AUX.1 and SRAM.LIG.AUX.2 can now fire
 #   * the side, tip-to-side and tip-to-tip spacing rules of LISD, LIG and M1-M3 (S.1 to S.5) are rewritten
 #     as line_space; the old filters dropped every violation between a short and a long edge
+#   * the enclosure and exact-width rules of V0 to V4 are rewritten as via_enclosure and via_width
 #   * rule names that had run into their descriptions, and two wrong names, are repaired
 #   * converted from .lydrc to plain .drc, always run in batch mode, and flat instead of deep
 #
@@ -143,6 +144,21 @@ def line_space(layer, name, side, tip_side, tip, short_tip)
   check.call(short.separation(mid, short_tip, projection), short_tip, "S.5", "tip-to-tip, one edge < 24 nm,")
 end
 
+# A via needs `long` of metal past it on one side and `short` on the opposite side.
+def via_enclosure(via, metal, long, short, rule)
+  ok = [[1, 0], [-1, 0], [0, 1], [0, -1]].collect do |x, y|
+    (via + via.moved(x * long, y * long) + via.moved(-x * short, -y * short)).merged.inside(metal)
+  end
+  via.not_interacting(ok.inject(:+)).output(rule, "#{rule} : Min. enclosure on two opposite sides : #{long / 1.nm}nm and #{short / 1.nm}nm")
+end
+
+# Two opposite edges of a via must lie on edges of the metal above it.
+def via_width(via, metal, rule)
+  shared = via.edges & metal.edges
+  ok = via.interacting(shared.with_angle(0), 2) + via.interacting(shared.with_angle(90), 2)
+  via.not_interacting(ok).output(rule, "#{rule} : via must be exactly as wide as the metal above it")
+end
+
 # DRC section
 ########################
 info("DRC section")
@@ -278,15 +294,15 @@ m1ovlp5v0 = (m1 & v0.sized(5.nm) - v0).sized(-2.5.nm+1.dbu).sized(2.5.nm-1.dbu)
 v0.edges.and(m1ovlp5v0).space(23.nm, euclidian).polygons.not(v0spaceortho).output("V0.S.2", "V0.S.2 : Min. corner-to-corner spacing between two V0 instances—both with a 5 nm M1 end-cap : 23nm")
 v0.edges.not_interacting(m1ovlp5v0).space(30.nm, euclidian).output("V0.S.3", "V0.S.3 : Min. corner-to-corner spacing between two V0 instances—both without a 5 nm M1 end-cap : 30nm")
 v0.edges.and(m1ovlp5v0).separation(v0.edges.not_interacting(m1ovlp5v0), 27.nm, euclidian).output("V0.S.4", "V0.S.4 : Min. corner-to-corner spacing between two V0 instances—one with and another without, a 5 nm M1 end-cap : 27nm")
-v0.not_interacting(m1ovlp5v0.sized(2.dbu)).output("V0.M1.EN.1", "V0.M1.EN.1 : enclosure of V0 by M1 on one side : 5nm")
+via_enclosure(v0, m1, 5.nm, 0, "V0.M1.EN.1")
 v0spaceortho.forget
 m1ovlp5v0.forget
-(lisd.enclosing(v0.not_interacting(lig), 3.nm, projection, two_connected_sides_allowed).edges - lisd.enclosing(v0.not_interacting(lig), 3.nm, projection, one_side_allowed).edges).output("V0.LISD.EN.2", "V0.LISD.EN.2 : Min. enclosure of V0 (interacting with LISD, but not with LIG) by LISD on at least two opposite sides is 3 nm and such a V0 must lie completely inside LISD : 3nm")
+via_enclosure(v0.not_interacting(lig), lisd, 3.nm, 3.nm, "V0.LISD.EN.2")
 lisd.enclosing(v0.interacting(lig), 3.nm, projection, one_side_allowed).output("V0.LISD.EN.3", "V0.LISD.EN.3 : Min. enclosure of V0 (sharing some, but not all its area with LISD) by LISD (interacting with LIG) on at least two opposite sides is 3 nm and such a V0 does not need to lie completely inside LISD : 3nm")
 (v0.enclosing(lig, 1.nm, projection, two_connected_sides_allowed).edges - v0.enclosing(lig, 1.nm, projection, one_side_allowed).edges).not(lig).output("V0.LIG.EN.4", "V0.LIG.EN.4 : Min. enclosure of LIG by V0 (interacting with LIG and not inside LISD) on two opposite sides is 1 nm : 1nm")
 (v0 & lig).with_area(0 .. 0.000288).output("V0.LIG.A.1", "V0.LIG.A.1 : Min. area of overlap between V0 (interacting with LIG and not inside LISD) and LIG : 288nm2")
 ((v0 - m1) + (v0 - lig.sized(1.nm) - lisd)).output("V0.AUX.1-2", "V0.AUX.1-2 : V0 must always interact with M1 and [LISD|LIG]")
-v0.not_interacting(m1.enclosing(v0, 1.dbu, projection, two_opposite_sides_allowed).edges).output("V0.M1.AUX.3", "V0.M1.AUX.3 : V0 must exactly be the same width as M1 along the direction perpendicular to the M1 length")
+via_width(v0, m1, "V0.M1.AUX.3")
 
 
 ###   M1
@@ -326,13 +342,12 @@ v1.edges.not_interacting(m2ovlp5v1).space(30.nm, euclidian).output("V1.S.3", "V1
 v1.edges.and(m2ovlp5v1).separation(v1.edges.not_interacting(m2ovlp5v1), 27.nm, euclidian).output("V1.S.4", "V1.S.4 : Min. corner-to-corner spacing between two V1 instances—one with and another without, a 5 nm M2 end-cap : 27nm")
 v1spaceortho.forget
 m1ovlp5v1 = (m1 & v1.sized(5.nm) - v1).sized(-2.5.nm+1.dbu).sized(2.5.nm-1.dbu)
-v1.interacting(m1.enclosing(v1, 2.nm, projection, two_connected_sides_allowed).edges - m1.enclosing(v1, 2.nm, projection, one_side_allowed).edges).output("V1.M1.EN.1", "V1.M1.EN.1 : Min. enclosure of V1 by M1 on at least two opposite sides  : 5nm & 2nm")
-v1.interacting(m1.enclosing(v1, 5.nm, projection, two_connected_sides_allowed).edges - m1.enclosing(v1, 5.nm, projection, one_side_allowed).edges).not_interacting(m1ovlp5v1.sized(1.dbu)).output("V1.M1.EN.1", "V1.M1.EN.1 : Min. enclosure of V1 by M1 on at least two opposite sides  : 5nm & 2nm")
-v1.not_interacting(m2ovlp5v1.sized(2.dbu)).output("V1.M2.EN.2", "V1.M2.EN.2 : enclosure of V1 by M2 on one side : 5nm")
+via_enclosure(v1, m1, 5.nm, 2.nm, "V1.M1.EN.1")
+via_enclosure(v1, m2, 5.nm, 0, "V1.M2.EN.2")
 m1ovlp5v1.forget
 m2ovlp5v1.forget
 ((v1 - m2) + (v1 - m1)).output("V1.AUX.1", "V1.AUX.1 : V1 must be inside M1 and M2")
-v1.not_interacting(m2.enclosing(v1, 1.dbu, projection, two_opposite_sides_allowed).edges).output("V1.M2.AUX.2", "V1.M2.AUX.2 : V1 must exactly be the same width as M2 along the direction perpendicular to the M2 length")
+via_width(v1, m2, "V1.M2.AUX.2")
 
 ###   V2
 # rule V2.W.1 not checked for the instance along the length of M3
@@ -344,11 +359,11 @@ m3ovlp5v2 = (m3 & v2.sized(5.nm) - v2).sized(-2.5.nm+1.dbu).sized(2.5.nm)
 v2.edges.and(m3ovlp5v2).space(23.nm, euclidian).polygons.not(v2spaceortho).output("V2.S.2", "V2.S.2 : Min. corner-to-corner spacing between two V2 instances—both with a 5 nm M3 end-cap : 23nm")
 v2.edges.not_interacting(m3ovlp5v2).space(30.nm, euclidian).output("V2.S.3", "V2.S.3 : Min. corner-to-corner spacing between two V2 instances—both without a 5 nm M3 end-cap : 30nm")
 v2.edges.and(m3ovlp5v2).separation(v2.edges.not_interacting(m3ovlp5v2), 27.nm, euclidian).output("V2.S.4", "V2.S.4 : Min. corner-to-corner spacing between two V2 instances—one with and another without, a 5 nm M3 end-cap : 27nm")
-v2.interacting(m2.enclosing(v2, 5.nm, projection, two_connected_sides_allowed).edges - m2.enclosing(v2, 5.nm, projection, one_side_allowed).edges).output("V2.M2.EN.1", "V2.M2.EN.1 : Min. enclosure of V2 by M2 on at least two opposite sides  : 5nm")
-v2.not_interacting(m3ovlp5v2.sized(2.dbu)).output("V2.M3.EN.2", "V2.M3.EN.2 : enclosure of V2 by M3 on one side : 5nm")
+via_enclosure(v2, m2, 5.nm, 5.nm, "V2.M2.EN.1")
+via_enclosure(v2, m3, 5.nm, 0, "V2.M3.EN.2")
 m3ovlp5v2.forget
 ((v2 - m3) + (v2 - m2)).output("V2.AUX.1", "V2.AUX.1 : V2 must be inside M2 and M3")
-v2.not_interacting(m3.enclosing(v2, 1.dbu, projection, two_opposite_sides_allowed).edges).output("V2.M3.AUX.2", "V2.M3.AUX.2 : V2 must exactly be the same width as M3 along the direction perpendicular to the M3 length")
+via_width(v2, m3, "V2.M3.AUX.2")
 
 ###   V3
 # rule V3.W.1 not checked for the instance along the length of M4
@@ -361,10 +376,10 @@ v3.edges.and(m4ovlp5v3).space(23.nm, euclidian).polygons.not(v3spaceortho).outpu
 v3.edges.not_interacting(m4ovlp5v3).space(30.nm, euclidian).output("V3.S.3", "V3.S.3 : Min. corner-to-corner spacing between two V3 instances—both without a 5 nm M4 end-cap : 30nm")
 v3.edges.and(m4ovlp5v3).separation(v3.edges.not_interacting(m4ovlp5v3), 27.nm, euclidian).output("V3.S.4", "V3.S.4 : Min. corner-to-corner spacing between two V3 instances—one with and another without, a 5 nm M4 end-cap : 27nm")
 m4ovlp5v3.forget
-v3.interacting(m3.enclosing(v3, 5.nm, projection, two_connected_sides_allowed).edges - m3.enclosing(v3, 5.nm, projection, one_side_allowed).edges).output("V3.M3.EN.1", "V3.M3.EN.1 : Min. enclosure of V3 by M3 on at least two opposite sides  : 5nm")
-v3.interacting(m4.enclosing(v3, 11.nm, projection, two_connected_sides_allowed).edges - m4.enclosing(v3, 11.nm, projection, one_side_allowed).edges).output("V3.M4.EN.2", "V3.M4.EN.2 : Min. enclosure of V3 by M4 on at least two opposite sides  : 11nm")
+via_enclosure(v3, m3, 5.nm, 5.nm, "V3.M3.EN.1")
+via_enclosure(v3, m4, 11.nm, 11.nm, "V3.M4.EN.2")
 ((v3 - m4) + (v3 - m3)).output("V3.AUX.1", "V3.AUX.1 : V3 must be inside M3 and M4")
-v3.not_interacting(m4.enclosing(v3, 1.dbu, projection, two_opposite_sides_allowed).edges.with_angle(0)).output("V3.M4.AUX.2", "V3.M4.AUX.2 : V3 must exactly be the same width as M4 along the direction perpendicular to the M4 length")
+via_width(v3, m4, "V3.M4.AUX.2")
 
 
 ###   M4
@@ -408,9 +423,9 @@ m5.corners(0..90).sized(1.nm).output("M5.AUX.3", "M5.AUX.3 : M5 may not bend")
 # rule V4.W.1 not checked for the instance along the length of M5
 v4.width(24.nm).output("V4.W.1", "V4.W.1 : Min. width of V4 : 24nm")
 v4.space(33.nm, euclidian).output("V4.S.1-2-3", "V4.S.1-2-3 : Min. spacing between V4 : 33nm")
-v4.interacting(m4.enclosing(v4, 11.nm, projection, two_connected_sides_allowed).edges - m4.enclosing(v4, 11.nm, projection, one_side_allowed).edges).output("V4.M4.EN.1", "V4.M4.EN.1 : Min. enclosure of V4 by M4 on at least two opposite sides  : 11nm")
+via_enclosure(v4, m4, 11.nm, 11.nm, "V4.M4.EN.1")
 ((v4 - m4) + (v4 - m5)).output("V4.AUX.1", "V4.AUX.1 : V4 must be inside M4 and M5")
-v4.not_interacting(m5.enclosing(v4, 1.dbu, projection, two_opposite_sides_allowed).edges.with_angle(90)).output("V4.M5.AUX.2", "V4.M5.AUX.2 : V4 must exactly be the same width as M5 along the direction perpendicular to the M5 length")
+via_width(v4, m5, "V4.M5.AUX.2")
 
 ###   V5
 # rule V5.W.1 not checked for the instance along the length of M6

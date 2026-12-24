@@ -6,6 +6,15 @@ Contract every bitcell keeps, so that the array and periphery do not care which 
   * the wordline crosses the cell vertically; BL, BLB, VDD and VSS cross it horizontally on M2,
     centred on the y positions in RAILS
   * shapes shared with a neighbour are drawn in full, crossing the cell edge
+
+Each bitcell also brings the cells that finish an array around it. Their origin is the array corner
+or edge they touch, and they extend from there towards negative x (row_end), negative y (col_end) or
+both (corner). The other sides of the array use mirrored copies.
+  * row_end closes a column's diffusions, holds its well and substrate taps, and lets BL, BLB, VDD and
+    VSS through on M2. It joins the supplies of all columns on M3. With tie=True it also ties BL and
+    BLB to VDD, for dummy columns.
+  * col_end closes a row's gates and lets the wordline through on M1. With tie=True it ties the
+    wordline to VSS, for dummy rows.
 """
 import klayout.db as kdb
 
@@ -19,9 +28,24 @@ class Bitcell:
     WIDTH: float
     HEIGHT: float
     RAILS: dict[str, tuple[float, ...]]
+    ROW_END: float  # width of row_end and corner
+    COL_END: float  # height of col_end and corner
+    STRAPS: dict[str, float]  # M3 supply centre lines in row_end
 
     @classmethod
     def build(cls, layout: kdb.Layout) -> kdb.Cell:
+        raise NotImplementedError
+
+    @classmethod
+    def row_end(cls, layout: kdb.Layout, tie: bool = False) -> kdb.Cell:
+        raise NotImplementedError
+
+    @classmethod
+    def col_end(cls, layout: kdb.Layout, tie: bool = False) -> kdb.Cell:
+        raise NotImplementedError
+
+    @classmethod
+    def corner(cls, layout: kdb.Layout) -> kdb.Cell:
         raise NotImplementedError
 
 
@@ -41,6 +65,9 @@ class Bitcell111(Bitcell):
     WIDTH = 2 * tech.CPP
     HEIGHT = 8 * tech.FIN_PITCH
     RAILS = {"VSS": (0, 216), "BL": (54,), "VDD": (108,), "BLB": (162,)}
+    ROW_END = 3 * tech.CPP
+    COL_END = 2 * tech.FIN_PITCH
+    STRAPS = {"VDD": -54, "VSS": -126}
 
     @classmethod
     def build(cls, layout: kdb.Layout) -> kdb.Cell:
@@ -104,15 +131,99 @@ class Bitcell111(Bitcell):
         return c.cell
 
 
-def reference_devices(bitcell: type[Bitcell], rows: int, cols: int) -> tuple[list, list[str]]:
-    """Intended netlist of a rows x cols tile as (devices, pins), for LVS."""
+    @classmethod
+    def row_end(cls, layout: kdb.Layout, tie: bool = False) -> kdb.Cell:
+        L, H = cls.ROW_END, cls.HEIGHT
+        c = Canvas(layout, f"{cls.NAME}_row_end{'_tie' if tie else ''}")
+        for k in range(9):
+            c.rect("fin", -L, 27 * k - 3.5, 0, 27 * k + 3.5)
+        for x in (-27, -81, -135):
+            c.rect("gate", x - 10, 0, x + 10, H)
+        # The NMOS strips stop 25 nm past the last gate, as the pull-ups already do.
+        c.rect("active", -8, 13.5, 0, 40.5)
+        c.rect("active", -8, 175.5, 0, 202.5)
+
+        # From x=-54 outwards the implants swap over, which turns the actives there into taps.
+        c.rect("nselect", -54, 0, 0, 54)
+        c.rect("nselect", -54, 162, 0, H)
+        c.rect("pselect", -54, 54, 0, 162)
+        c.rect("pselect", -L, 0, -54, 54)
+        c.rect("pselect", -L, 162, -54, H)
+        c.rect("nselect", -L, 54, -54, 162)
+        c.rect("well", -L, 54, 0, 162)
+        for y in (0, 108, 216):  # substrate, well, substrate; three fins each, between two gates
+            c.rect("active", -116, y - 40.5, -100, y + 40.5)
+            c.rect("sdt", -120, y - 40.5, -96, y + 40.5)
+            c.rect("lisd", -120, y - 40.5, -96, y + 40.5)
+            c.square("v0", -108, y, 18)
+            c.rect("m1", -117, y - 15, -99, y + 15)
+            c.square("v1", -108, y, 18)
+
+        for ys in cls.RAILS.values():
+            for y in ys:
+                c.rect("m2", -L, y - 9, 0, y + 9)
+        for net, x in cls.STRAPS.items():
+            c.rect("m3", x - 18, 0, x + 18, H)
+            for y in cls.RAILS[net]:
+                c.rect("v2", x - 18, y - 9, x + 18, y + 9)
+        if tie:
+            c.rect("m1", -63, 40, -45, 176)
+            for y in (54, 108, 162):  # BL, VDD, BLB
+                c.square("v1", -54, y, 18)
+        for layer in ("sramdrc", "sramvt", "boundary"):
+            c.rect(layer, -L, 0, 0, H)
+        return c.cell
+
+    @classmethod
+    def col_end(cls, layout: kdb.Layout, tie: bool = False) -> kdb.Cell:
+        W, L = cls.WIDTH, cls.COL_END
+        c = Canvas(layout, f"{cls.NAME}_col_end{'_tie' if tie else ''}")
+        cls._gate_ends(c, 0, W, (27, 81))
+        c.rect("nselect", 0, -L, W, 0)
+        if tie:
+            c.square("v1", 54, 0, 18)  # wordline to the VSS rail on the array edge
+            c.rect("m1", 45, -14, 63, 0)
+        else:
+            c.rect("m1", 45, -L, 63, 0)
+        return c.cell
+
+    @classmethod
+    def corner(cls, layout: kdb.Layout) -> kdb.Cell:
+        L, D = cls.ROW_END, cls.COL_END
+        c = Canvas(layout, f"{cls.NAME}_corner")
+        cls._gate_ends(c, -L, 0, (-27, -81, -135))
+        c.rect("nselect", -54, -D, 0, 0)
+        c.rect("pselect", -L, -D, -54, 0)
+        for x in cls.STRAPS.values():
+            c.rect("m3", x - 18, -D, x + 18, 0)
+        return c.cell
+
+    @classmethod
+    def _gate_ends(cls, c: Canvas, x0: float, x1: float, gates: tuple[float, ...]) -> None:
+        """Run the gates two fins past the array and cut them there from whatever comes next."""
+        L = cls.COL_END
+        for x in gates:
+            c.rect("gate", x - 10, -L, x + 10, 0)
+        c.rect("gcut", x0, -L - 8.5, x1, -L + 8.5)
+        for y in (-27, -L):
+            c.rect("fin", x0, y - 3.5, x1, y + 3.5)
+        for layer in ("sramdrc", "sramvt", "boundary"):
+            c.rect(layer, x0, -L, x1, 0)
+
+
+def reference_devices(bitcell: type[Bitcell], rows: int, cols: int,
+                      dummy_rows: int = 0, dummy_cols: int = 0) -> tuple[list, list[str]]:
+    """Intended netlist of rows x cols cells as (devices, pins), for LVS. The dummy rows and columns
+    on each side have their wordline tied to VSS and their bitlines tied to VDD."""
     from ..verify.lvs import Mos
 
     pu, pg, pd = bitcell.FINS
     devices = []
-    for r in range(rows):
-        for c in range(cols):
-            wl, bl, blb, q, qb = f"WL{r}", f"BL{c}", f"BLB{c}", f"Q{r}_{c}", f"QB{r}_{c}"
+    for r in range(-dummy_rows, rows + dummy_rows):
+        for c in range(-dummy_cols, cols + dummy_cols):
+            wl = f"WL{r}" if 0 <= r < rows else "VSS"
+            bl, blb = (f"BL{c}", f"BLB{c}") if 0 <= c < cols else ("VDD", "VDD")
+            q, qb = f"Q{r}_{c}", f"QB{r}_{c}"
             devices += [
                 Mos("pmos_sram", q, qb, "VDD", pu), Mos("pmos_sram", qb, q, "VDD", pu),
                 Mos("nmos_sram", q, qb, "VSS", pd), Mos("nmos_sram", qb, q, "VSS", pd),

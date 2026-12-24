@@ -4,8 +4,8 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 
 ## Commands
 - `.venv/bin/asram bitcell` builds the bitcell and a tile and runs DRC and LVS
-- `.venv/bin/pytest tests/test_bitcell.py` (also `test_pdk_baseline.py`, `test_sim.py`); the three files are
-  independent, so run them in parallel
+- `.venv/bin/asram array --rows 16 --cols 32` does the same for a finished array
+- The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions
 - All drawing coordinates are nm, on a 0.25 nm grid. Draw through `geom.Canvas`.
@@ -18,7 +18,9 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 ## Checks
 - The rule source is `asap7_drm_201207a.pdf` in the PDK. The deck has had wrong rules before: when a result
   looks too good, read the manual and damage the layout to see whether the deck notices.
-- Every new cell gets a DRC test, an LVS test, and tests that a damaged version fails.
+- Every new cell gets a DRC test, an LVS test, and tests that a damaged version fails. Check the undamaged
+  copy the same way in the same test, or the failure may come from the copying.
+- A layout that uses a new layer or rule needs a case for it in `tests/test_deck.py`.
 - DRC runs flat. In KLayout's deep mode, markers come back in leaf-cell coordinates.
 - `PENDING_RULES` in `cli.py` lists rules that are knowingly open. Do not add to it to make a test pass.
 

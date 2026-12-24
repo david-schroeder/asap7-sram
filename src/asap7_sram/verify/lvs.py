@@ -1,9 +1,8 @@
 """Device extraction and netlist comparison for ASAP7, on klayout's Python API.
 
-Devices are extracted with three terminals. Bulk is not compared: neither the standard cells nor
-the bare bitcell contain well taps, so their wells are not tied to a supply inside the layout.
-Which well a device sits in is still checked, because extraction only recognises NMOS outside
-WELL under NSELECT and PMOS inside WELL under PSELECT.
+With bulk=True devices have four terminals, and wells and substrate must reach the right supply
+through taps. Standard cells and bare bitcell tiles have no taps, so they are compared with three.
+Either way NMOS is only recognised outside WELL under NSELECT, and PMOS inside WELL under PSELECT.
 """
 import re
 from collections.abc import Iterable
@@ -53,7 +52,7 @@ class _Log(kdb.GenericNetlistCompareLogger):
         self.lines.append(f"device type: layout {a.device_class().name} / reference {b.device_class().name}")
 
 
-def _flat_copy(layout: kdb.Layout, top: kdb.Cell) -> tuple[kdb.Layout, kdb.Cell]:
+def flat_copy(layout: kdb.Layout, top: kdb.Cell) -> tuple[kdb.Layout, kdb.Cell]:
     """Flattened copy that keeps only the labels drawn in `top` itself. A label inside a leaf
     cell names that cell's net, not one net of the block."""
     work = kdb.Layout()
@@ -69,10 +68,11 @@ def _flat_copy(layout: kdb.Layout, top: kdb.Cell) -> tuple[kdb.Layout, kdb.Cell]
     return work, cell
 
 
-def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = ()) -> kdb.Netlist:
+def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = (),
+            bulk: bool = False) -> kdb.Netlist:
     """Flat extraction. Nets labelled with a name in `join` count as connected; use that only for
     supplies that a later level straps together."""
-    layout, top = _flat_copy(layout, top)
+    layout, top = flat_copy(layout, top)
     l2n = kdb.LayoutToNetlist(kdb.RecursiveShapeIterator(layout, top, []))
     lay = {n: l2n.make_layer(layout.layer(*ld), n) for n, ld in tech.LAYERS.items()}
     text = {}
@@ -89,6 +89,12 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = ()) -> kdb.
     vt = {"sram": lay["sramvt"], "lvt": lay["lvt"], "slvt": lay["slvt"]}
     marked = lay["sramvt"] + lay["lvt"] + lay["slvt"]
 
+    ntap = lay["active"] & lay["nselect"] & lay["well"]
+    ptap = (lay["active"] & lay["pselect"]) - lay["well"]
+    substrate = lay["boundary"] - lay["well"]
+    for region, name in ((ntap, "ntap"), (ptap, "ptap"), (substrate, "substrate")):
+        l2n.register(region, name)
+
     sds = []
     for t, act in (("n", nact), ("p", pact)):
         # Only real channels split the diffusion; a cut gate leaves nothing over the fin.
@@ -98,12 +104,21 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = ()) -> kdb.
         for name in VTS:
             chan = act & gate
             chan = chan - marked if name == "rvt" else chan & vt[name]
-            l2n.extract_devices(kdb.DeviceExtractorMOS3Transistor(f"{t}mos_{name}"),
-                                {"SD": sd, "G": chan, "P": gate})
+            layers = {"SD": sd, "G": chan, "P": gate}
+            if bulk:
+                layers["W"] = substrate if t == "n" else lay["well"]
+            extractor = kdb.DeviceExtractorMOS4Transistor if bulk else kdb.DeviceExtractorMOS3Transistor
+            l2n.extract_devices(extractor(f"{t}mos_{name}"), layers)
 
     for layer in [*sds, gate, *(lay[n] for n in ("sdt", "lisd", "lig", "v0", "m1", "v1", "m2", "v2", "m3"))]:
         l2n.connect(layer)
     pairs = [(sd, lay["sdt"]) for sd in sds]
+    if bulk:
+        for layer in (lay["well"], substrate, ntap, ptap):
+            l2n.connect(layer)
+        pairs += [(ntap, lay["sdt"]), (ptap, lay["sdt"]), (ntap, lay["well"])]
+        l2n.connect_global(substrate, "SUBSTRATE")
+        l2n.connect_global(ptap, "SUBSTRATE")
     pairs += [(lay[a], lay[b]) for a, b in (
         ("sdt", "lisd"), ("lisd", "lig"), ("lisd", "v0"), ("lig", "v0"), ("v0", "m1"),
         ("m1", "v1"), ("v1", "m2"), ("m2", "v2"), ("v2", "m3"))]
@@ -117,11 +132,11 @@ def extract(layout: kdb.Layout, top: kdb.Cell, join: Iterable[str] = ()) -> kdb.
     return l2n.netlist().dup()
 
 
-def reference(name: str, devices: Iterable[Mos], pins: Iterable[str]) -> kdb.Netlist:
+def reference(name: str, devices: Iterable[Mos], pins: Iterable[str], bulk: bool = False) -> kdb.Netlist:
     nl = kdb.Netlist()
     classes = {}
     for model in MODELS:
-        classes[model] = kdb.DeviceClassMOS3Transistor()
+        classes[model] = kdb.DeviceClassMOS4Transistor() if bulk else kdb.DeviceClassMOS3Transistor()
         classes[model].name = model
         nl.add(classes[model])
     ckt = kdb.Circuit()
@@ -136,7 +151,10 @@ def reference(name: str, devices: Iterable[Mos], pins: Iterable[str]) -> kdb.Net
 
     for i, m in enumerate(devices):
         dev = ckt.create_device(classes[m.model], f"M{i}")
-        for term, n in (("D", m.d), ("G", m.g), ("S", m.s)):
+        terminals = [("D", m.d), ("G", m.g), ("S", m.s)]
+        if bulk:
+            terminals.append(("B", "VSS" if m.model.startswith("n") else "VDD"))
+        for term, n in terminals:
             dev.connect_terminal(term, net(n))
         dev.set_parameter("L", tech.GATE_W / 1000)
         dev.set_parameter("W", m.nfin * tech.FIN_PITCH / 1000)

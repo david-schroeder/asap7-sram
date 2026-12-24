@@ -2,13 +2,13 @@
 import argparse
 import sys
 
-from . import array, config, geom, render
+from . import array, config, geom, render, tech
 from .cells import BITCELLS
 from .cells.bitcell import reference_devices
 from .sim import margins, models
 from .verify import drc, lvs
 
-# Needs well taps, which arrive with the array edge cells.
+# A bare tile has no well taps; `asram array` does, and must pass every rule.
 PENDING_RULES = {"ACTIVE.LUP.1"}
 
 
@@ -35,6 +35,28 @@ def cmd_bitcell(args) -> int:
     for line in res.log[:20]:
         print(f"  {line}")
     return int(bool(bad) or not res.match)
+
+
+def cmd_array(args) -> int:
+    cell = BITCELLS[args.cell]
+    ly = geom.new_layout()
+    top = array.array(ly, cell, args.rows, args.cols, args.dummies)
+    gds = geom.write_gds(ly, top, config.BUILD / f"{top.name}.gds")
+    box = top.dbbox(ly.layer(*tech.LAYERS["boundary"]))
+    bits = args.rows * args.cols
+    share = bits * cell.WIDTH * cell.HEIGHT / 1e6 / box.area()
+    print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um, {bits} bits, "
+          f"{share:.0%} of the area is used bitcells")
+    print(f"  wrote {gds}")
+
+    markers = drc.run(gds)
+    print(f"DRC, whole array: {drc.summary(markers)}")
+    ref = reference_devices(cell, args.rows, args.cols, args.dummies, args.dummies)
+    res = lvs.compare(lvs.extract(ly, top, bulk=True), lvs.reference(top.name, *ref, bulk=True))
+    print(f"LVS with wells and substrate: {'match' if res.match else 'MISMATCH'}")
+    for line in res.log[:20]:
+        print(f"  {line}")
+    return int(bool(markers) or not res.match)
 
 
 def cmd_margins(args) -> int:
@@ -72,6 +94,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="asram", description=__doc__)
     sub = ap.add_subparsers(required=True)
     for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
+                           ("array", cmd_array, "build a finished array, then run DRC and LVS"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("render", cmd_render, "draw a bitcell to PNG"),
                            ("fetch-models", cmd_fetch_models, "download and compile BSIM-CMG")):
@@ -79,9 +102,11 @@ def main(argv=None) -> int:
         p.set_defaults(fn=fn)
         if fn is not cmd_fetch_models:
             p.add_argument("--cell", choices=sorted(BITCELLS), default="111")
-        if fn is cmd_bitcell:
+        if fn in (cmd_bitcell, cmd_array):
             p.add_argument("--rows", type=int, default=8)
             p.add_argument("--cols", type=int, default=6)
+        if fn is cmd_array:
+            p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
         if fn is cmd_margins:
             p.add_argument("--vdd", type=float, default=0.7)
     args = ap.parse_args(argv)

@@ -3,13 +3,15 @@
 A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD-Project/asap7)
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
-**Status:** the first bitcell exists. There is no macro yet.
+**Status:** finished bitcell arrays exist. There are no row or column circuits and no macro yet.
 
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
-| DRC | clean inside a tiled array; the array outline and well taps are not drawn yet |
-| LVS | matches, checked up to 64 × 32 cells |
+| Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
+| Example | 64 × 32 bits in 7.45 × 7.45 µm, 86 % of it used bitcells |
+| DRC | whole arrays clean, outline included, checked up to 64 × 32 |
+| LVS | whole arrays match, wells and substrate included, checked up to 64 × 32 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
 
 ## Setup
@@ -26,6 +28,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ```
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
+asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram margins    # read, hold and write margins at each corner
 asram render     # pictures of the cell
 pytest
@@ -36,8 +39,8 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 ## Roadmap
 
 1. ~~Scaffold and 1-1-1 bitcell~~
-2. ~~LVS, validated on the PDK's standard cells~~ (bulk connections still to come, with the well taps)
-3. Array with dummy, edge and well-tap cells, DRC clean including its outline
+2. ~~LVS, validated on the PDK's standard cells~~
+3. ~~Array with dummy, edge and well-tap cells~~
 4. Periphery on the bitcell pitch: wordline driver and decoder, precharge, column mux, sense amp, write driver
 5. First macro: 64 × 8, 4:1 column mux
 6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts
@@ -45,12 +48,13 @@ Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPE
 ## Limits of the checks
 
 - `decks/asap7.drc` is a corrected copy of the OpenROAD-flow-scripts deck; the changes are listed at its
-  top. It does not cover the whole design rule manual, and it is not the official Calibre deck.
-- LVS compares three-terminal devices. 7 of the 273 standard cells with netlists do not match, because
+  top. `tests/test_deck.py` shows that it catches violations of 63 rules on the layers drawn so far. It does
+  not cover the whole design rule manual, and it is not the official Calibre deck.
+- The standard cells are compared without wells, because they contain no taps. 7 of the 273 standard cells with netlists do not match, because
   the PDK orders series transistors differently in layout and netlist.
 - The PDK's transistor cards are for BSIM-CMG 107 and run here on version 111. On-current at TT is
   6 to 9 % below the ASAP7 paper.
-- There is no parasitic extraction yet.
+- There is no parasitic extraction yet, so nothing here says how fast an array is.
 
 ## Licence
 
