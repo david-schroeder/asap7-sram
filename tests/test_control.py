@@ -147,6 +147,17 @@ def test_extracted_cells_have_the_transistors_of_the_schematic():
 
 
 @needs_pdk
+@pytest.mark.parametrize("vt", ["rvt", "lvt"])
+def test_extracted_cells_have_a_likely_capacitance(vt):
+    """The extraction writes small values in farad and others in fF. Read wrongly, they add up to 34 times too much."""
+    for c in control.library(vt):
+        lines = [ln.split() for ln in control.extracted_cell(c, vt).splitlines()]
+        per_fin = sum(float(w[3][:-1]) for w in lines if w[0][0] == "C") / \
+            sum(int(w[-1].removeprefix("nfin=")) for w in lines if w[0][0] == "N")
+        assert 0.02 < per_fin < 0.12, (c, per_fin)
+
+
+@needs_pdk
 @pytest.mark.parametrize("rows", ROWS)
 def test_no_cell_breaks_a_design_rule(rows):
     n = control.control(rows, control.timing(rows))
