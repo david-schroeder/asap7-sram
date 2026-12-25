@@ -114,8 +114,12 @@ class Wire:
     length: dict[str, float] = field(default_factory=dict)  # nm of centre line on each metal
 
 
-class RoutingFailed(RuntimeError):
-    pass
+class NoRoom(RuntimeError):
+    """The cells or their wires do not fit. Another placement or one more cell row may help."""
+
+
+# What OpenROAD says then: the cells need more than all rows, a cell finds no place, a wire finds no way
+_NO_ROOM = tuple(f"[ERROR {code}]" for code in ("GPL-0301", "DPL-0036", "DRT-0255"))
 
 
 def available() -> bool:
@@ -135,8 +139,8 @@ def _run(folder: Path, name: str, script: str) -> None:
         code = subprocess.run([tool, "-exit", "-no_splash", "-no_init", "-threads", str(THREADS), f"{name}.tcl"],
                               cwd=folder, stdout=out, stderr=subprocess.STDOUT).returncode
     text = log.read_text()
-    if "[ERROR DRT-0255]" in text:
-        raise RoutingFailed(f"no way is left for a wire, see {log}")
+    if errors := [line for line in text.splitlines() if line.startswith(_NO_ROOM)]:
+        raise NoRoom(f"{errors[0]}, see {log}")
     if code or "[ERROR" in text:
         raise RuntimeError(f"OpenROAD failed, see {log}:\n{text[-2000:]}")
 
@@ -180,7 +184,7 @@ detailed_route -droute_end_iter {iterations} -output_drc drc.rpt
 write_def routed.def
 """)
     if bad := re.findall(r"violation type: (.*)", (folder / "drc.rpt").read_text()):
-        raise RoutingFailed(f"{len(bad)} places are left where wires are too close, see {folder / 'drc.rpt'}")
+        raise NoRoom(f"{len(bad)} places are left where wires are too close, see {folder / 'drc.rpt'}")
     return _read_routes((folder / "routed.def").read_text())
 
 
@@ -299,7 +303,7 @@ def _read_routes(text: str) -> dict[str, Wire]:
     for net, body in re.findall(r"^\s*- (\S+)(.*?);\s*$", section, re.M | re.S):
         wire = out[net] = Wire()
         if "+ ROUTED" not in body:
-            raise RoutingFailed(f"{net} has no wires")
+            raise NoRoom(f"{net} has no wires")
         for part in re.split(r"\bNEW\b", body.split("+ ROUTED")[1]):
             _read_wire(wire, part.split())
     return out

@@ -21,7 +21,7 @@ from ..control import Timing
 from ..geom import Canvas, dbu
 from . import floorplan, logic, openroad, stdcells
 from .floorplan import CPP, ROW, TAP, Floorplan, Rect
-from .openroad import RoutingFailed, Site, Wire
+from .openroad import NoRoom, Site, Wire
 
 FILL = 0.88  # most of the cell rows' width that the control logic may take
 # Placements to try until one can be routed, as (density, seed). If none can, the macro gets another cell row.
@@ -89,10 +89,10 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
         try:
             placed, routes = _place_and_route(folder, plan, cells, nets, sites, free, supplies)
             break
-        except RoutingFailed as error:
+        except NoRoom as error:
             failed.append(f"with {bottom_rows} rows below the wordline drivers:\n{error}")
             if len(failed) > EXTRA_ROWS:
-                raise RoutingFailed("\n".join(failed))
+                raise NoRoom("\n".join(failed))
     else:
         raise ValueError(f"the control logic does not fit into {MOST_ROWS} rows")
 
@@ -132,12 +132,12 @@ def _place_and_route(folder: Path, plan: Floorplan, cells: dict[str, str], nets:
     """The first placement that can be routed, with its wires."""
     failed = []
     for density, seed in ATTEMPTS:
-        placed = openroad.place(folder, plan, cells, nets, fixed, free, density, seed)
         try:
+            placed = openroad.place(folder, plan, cells, nets, fixed, free, density, seed)
             return placed, openroad.route(folder, plan, cells, nets, placed, supplies, ITERATIONS)
-        except RoutingFailed as error:
+        except NoRoom as error:
             failed.append(f"  density {density}, seed {seed}: {error}")
-    raise RoutingFailed("\n".join(failed))
+    raise NoRoom("\n".join(failed))
 
 
 def reference(built: MacroLayout, bitcell: type[Bitcell]) -> tuple[list, list[str]]:

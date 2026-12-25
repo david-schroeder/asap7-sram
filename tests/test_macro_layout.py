@@ -80,6 +80,27 @@ def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
     assert files[0] == files[1]
 
 
+@pytest.mark.parametrize("error,timing", [("DPL-0036", Timing(sense=("AND2x2", "AND3x2"), hold=("HB1xp67",) * 2)),
+                                          ("GPL-0301", Timing(sense=("AND2x2",) * 3 + ("AND3x2",)))])
+def test_nearly_full_rows_get_one_more(error, timing, tmp_path, monkeypatch):
+    """Placement fails with either error when the control logic has just enough room by its width."""
+    monkeypatch.setattr(macro_layout, "FILL", 1.0)
+    monkeypatch.setattr(macro_layout, "ATTEMPTS", ((1.0, 1),))
+    seen, place = [], openroad.place
+
+    def watched(*args):
+        try:
+            return place(*args)
+        except openroad.NoRoom as e:
+            seen.append(str(e))
+            raise
+
+    monkeypatch.setattr(openroad, "place", watched)
+    _, built = build(16, 32, timing, folder=tmp_path)
+    assert len(seen) == 1 and error in seen[0]
+    assert sum(r.x0 == 0 for r in built.plan.cell_rows) == 4
+
+
 @needs_klayout
 def test_cell_that_breaks_a_rule_is_noticed(small, tmp_path):
     """BUFx2 does, see tests/test_pdk_baseline.py."""
