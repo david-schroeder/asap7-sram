@@ -17,8 +17,8 @@ Nothing has been measured on silicon, and the PDK is a predictive one that nobod
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 64 × 72 |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm. DRC clean, and LVS matches |
 | More words | 2 or 4 banks of 1 or 2 arrays, so far up to 1024 words of 36 bits. 512 × 32: 21.5 × 35.4 µm, 1024 × 32: 43.1 × 35.8 µm. DRC clean, and LVS matches |
-| Clock to output | 346 ps at TT, 511 ps at SS, 256 ps at FF, simulated from the layout, with margins, see below |
-| Shortest cycle | 487 ps at TT, 728 ps at SS, 360 ps at FF |
+| Clock to output | 310 ps at TT, 459 ps at SS, 229 ps at FF, simulated from the layout, with margins, see below |
+| Shortest cycle | 437 ps at TT, 653 ps at SS, 323 ps at FF |
 | Clock to output for 256 words | before margins and at 0.7 V at every corner: 369 ps at TT, 432 ps at SS, 323 ps at FF for one array of 64 × 60, without the wires between the arrays; 336, 390 and 297 ps with `--lvt` |
 | The same with banks | 385 ps at TT, 452 ps at SS, 336 ps at FF for 512 × 32, and 407, 478 and 355 ps for 1024 × 32, from the pin for clk on; one of their arrays alone takes 367, 429 and 321 ps |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
@@ -64,9 +64,9 @@ has run for this macro. That can be interrupted: finished simulations are kept i
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|
-| clk to rd_out | 511 ps | 346 ps | 256 ps | 218 ps |
-| Shortest cycle | 728 ps | 487 ps | 360 ps | 157 ps |
-| clk high or low, at least | 128 ps | 86 ps | 64 ps | not given |
+| clk to rd_out | 459 ps | 310 ps | 229 ps | 218 ps |
+| Shortest cycle | 653 ps | 437 ps | 323 ps | 157 ps |
+| clk high or low, at least | 115 ps | 78 ps | 57 ps | not given |
 | Setup / hold of ce_in | 67 / 8 ps | 47 / 11 ps | 37 / 12 ps | 50 / 50 ps |
 | Setup / hold of we_in | 32 / 35 ps | 22 / 27 ps | 18 / 22 ps | 50 / 50 ps |
 | Setup / hold of addr_in | 13 / 56 ps | 7 / 45 ps | 7 / 37 ps | 50 / 50 ps |
@@ -75,8 +75,13 @@ has run for this macro. That can be interrupted: finished simulations are kept i
 | Leakage | 0.41 µW | 0.07 µW | 0.09 µW | 129 µW |
 | Capacitance of clk / other inputs, at most | 7.5 / 1.2 fF | 7.8 / 1.2 fF | 8.4 / 1.2 fF | 25 / 5 fF |
 
-The times contain the margins at the top of `characterized/__init__.py`, which cover the slowest wires that the PDK
-can be read to have. Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs.
+Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs. The times contain the margins
+at the top of `characterized/__init__.py`: 5 % on delays and cycles, and 12 ps on setup and hold times. The 5 % are a
+judgement, meant to cover the error of the extraction and of the simulation. Wires are nominal, as in the libraries of
+the standard cells. With the slowest wires that the PDK can be read to have, an access takes 14 % (SS) to 16 % (FF)
+longer, and the views do not cover that. They do not cover the drop on the supply wires either, nor mismatch besides the
+offset of the sense amplifiers. The 12 ps do cover the slowest wires, but for the hold time of wd_in in large macros:
+that gets 14.5 ps longer in 256 × 57 at SS.
 
 ## In OpenROAD-flow-scripts
 
@@ -89,7 +94,8 @@ make -C $ORFS/flow DESIGN_CONFIG=$PWD/examples/orfs/config.mk WORK_HOME=$PWD/bui
 
 `CORNER=TC` or `WC` picks another corner than the platform's default BC, which is FF, and `CLOCK_PERIOD_PS` another
 period. The flow needs no change. At these periods it ends without timing violations and without errors from the
-router, and the power grid reaches every supply strap of the macros:
+router, and the power grid reaches every supply strap of the macros. These results are from views that still had a margin
+of 17 % on delays and cycles:
 
 | Corner | Clock | Power | Power with FakeRAM | Setup slack | Setup slack with FakeRAM |
 |---|---|---|---|---|---|
@@ -127,8 +133,8 @@ in this design, because the flow found no place for them at 45 %.
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
   lengths in the 64 × 8 macro with the values of an average wire.
-- The sense amplifier's 30 mV offset in the simulations is an assumption. So is the rest of the margin for mismatch
-  and for the drop on the supply wires, which are ideal in all simulations.
+- The sense amplifier's 30 mV offset in the simulations is an assumption. The views have no margin for other mismatch,
+  nor for the drop on the supply wires, which are ideal in all simulations.
 
 ## Licence
 

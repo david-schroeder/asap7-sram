@@ -31,16 +31,21 @@ JOBS = 3  # simulations at a time, so that the machine stays usable
 
 # --- margins ------------------------------------------------------------------------------------------------
 # Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
-# bits count, and what is searched for errs on the safe side by the step of the search. On top come
-#   * wires. The tables have nominal ones, like the libraries of the standard cells. With the slowest wires of
-#     pex.process an access takes 14 % (SS) to 16 % (FF) longer, and setup and hold grow by up to 6.3 ps.
-#   * the bits that are not simulated. With all 14 bits of an array with 64 rows an access takes 0.8 % longer than
-#     with one of them and the others as loads.
-#   * the interpolation between CONSTRAINT_SLEWS, up to 1.6 ps.
-# That uses up nearly all of the first two and leaves 4 ps of the last. There is no margin for what is not simulated:
-# the drop on the supply wires, and mismatch besides that offset.
-DELAY = 1.17  # times the delay and slew of the outputs
-PERIOD = 1.17  # times the shortest cycle and the shortest time that clk is high or low
+# bits count, and what is searched for errs on the safe side by the step of the search. Wires are nominal, like those in
+# the libraries of the standard cells, which have no margin for them either.
+#
+# DELAY and PERIOD are a judgement. They are meant to cover the error of the extraction and of the simulation, such as
+# that of simulating only some of the bits: with all 14 bits of an array with 64 rows an access takes 0.8 % longer than
+# with one of them and the others as loads. They do not cover
+#   * the slowest wires, with every value in pex/process.py at its high setting at once. Several of these settings are
+#     assumptions of this project. An access then takes 14 % (SS) to 16 % (FF) longer. "checks" in each file has this.
+#   * the drop on the supply wires
+#   * mismatch besides path.OFFSET
+# CONSTRAINT covers the interpolation between CONSTRAINT_SLEWS, up to 1.6 ps, and in 64 x 8 also the slowest wires,
+# which make setup and hold up to 6.3 ps longer. In large macros it does not cover them for the hold time of wd_in,
+# where clk has much longer wires than the input: 14.5 ps in 256 x 57 at SS. Nor does it cover supply drop and mismatch.
+DELAY = 1.05  # times the delay and slew of the outputs
+PERIOD = 1.05  # times the shortest cycle and the shortest time that clk is high or low
 CONSTRAINT = 12.0  # ps on every setup and hold time
 
 
