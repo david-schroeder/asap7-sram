@@ -46,13 +46,17 @@ WIDTH, HEIGHT = 5724, 10608
 DX, DY = 270, 1680  # of the data path; keeps its M4 on the tracks
 
 
+MASKED = replace(TIMING, setup=TIMING.setup | {"w_mask_in": 0.051}, hold=TIMING.hold | {"w_mask_in": 0.012})
+
+
 def description(**changes):
-    names = Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, (), TIMING, POWER).pin_names()
+    names = Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, (), TIMING, POWER, mask=changes.get("mask")).pin_names()
     pins = [Pin(n, ((0, 48 * (4 * i + 1), 84, 48 * (4 * i + 1) + 24),)) for i, n in enumerate(names[:-2])]
     for net, y in (("VDD", 624), ("VSS", 96)):
         ys = [DY + 864 * bit + y for bit in range(8)]
         pins.append(Pin(net, tuple((168, y, WIDTH - 24, y + 120) for y in ys)))
-    return replace(Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, tuple(pins), TIMING, POWER,
+    times = MASKED if "mask" in changes else TIMING
+    return replace(Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, tuple(pins), times, POWER,
                          made_up="all pins, supply straps, timing and power"), **changes)
 
 
@@ -548,11 +552,11 @@ BENCH = """
 module bench;
   reg clk = 0, we = 0, ce = 0;
   reg [5:0] a = 0;
-  reg [7:0] d = 0;
+  reg [7:0] d = 0, m = 0;
   wire [7:0] q0, q1;
   integer i, seed = {seed}, differ = 0, reads = 0, writes = 0;
-  {ours} ours (.clk(clk), .addr_in(a), .we_in(we), .ce_in(ce), .wd_in(d), .rd_out(q0));
-  {theirs} theirs (.clk(clk), .addr_in(a), .we_in(we), .ce_in(ce), .wd_in(d), .rd_out(q1));
+  {ours} ours (.clk(clk), .addr_in(a), .we_in(we), .ce_in(ce), .wd_in(d), .rd_out(q0){mask});
+  {theirs} theirs (.clk(clk), .addr_in(a), .we_in(we), .ce_in(ce), .wd_in(d), .rd_out(q1){every});
   always #5 clk = ~clk;
   initial begin
     {init}
@@ -560,6 +564,7 @@ module bench;
       @(negedge clk);
       if (i > 0 && q0 !== q1) differ = differ + 1;
       a = $random(seed); d = $random(seed); we = $random(seed); ce = ($random(seed) & 7) != 0;
+      m = $random(seed);
       reads = reads + (ce & ~we); writes = writes + (ce & we);
     end
     @(negedge clk);
@@ -571,10 +576,11 @@ endmodule
 """
 
 
-def compare(tmp_path, ours, theirs, names, init=""):
+def compare(tmp_path, ours, theirs, names, init="", mask=("", "")):
     (tmp_path / "ours.v").write_text(ours)
     (tmp_path / "theirs.v").write_text(theirs)
-    (tmp_path / "bench.v").write_text(BENCH.format(seed=7, ours=names[0], theirs=names[1], init=init))
+    (tmp_path / "bench.v").write_text(BENCH.format(seed=7, ours=names[0], theirs=names[1], init=init,
+                                                  mask=mask[0], every=mask[1]))
     code, out = run("iverilog", "-g2012", "-o", "sim", "bench.v", "ours.v", "theirs.v", cwd=tmp_path)
     assert code == 0, out
     code, out = run("vvp", "sim", cwd=tmp_path)
@@ -583,13 +589,19 @@ def compare(tmp_path, ours, theirs, names, init=""):
     return differ
 
 
-def fakeram(name="fakeram7_64x8", fix=True):
-    """ORFS's own model, cut down to our size. With fix=True a write replaces the word."""
+def fakeram(name="fakeram7_64x8", fix=True, mask=False):
+    """ORFS's own model, cut down to our size. With fix=True a write replaces the word. With a mask it is what
+    FakeRAM's generator makes: ORFS has only taken the mask out."""
     text = (ORFS / "verilog" / "fakeram7_64x21.v").read_text().replace("fakeram7_64x21", name)
     text = text.replace("BITS = 21", "BITS = 8").replace("(posedge clk *> rd_out)", "(clk *> rd_out)")
     if fix:
         assert text.count("(wd_in) | (mem[addr_in])") == 1
-        text = text.replace("(wd_in) | (mem[addr_in])", "wd_in")
+        text = text.replace("(wd_in) | (mem[addr_in])",
+                            "(wd_in & w_mask_in) | (mem[addr_in] & ~w_mask_in)" if mask else "wd_in")
+    if mask:
+        text = text.replace("   wd_in,\n", "   wd_in,\n   w_mask_in,\n", 1)
+        text = text.replace("wd_in;\n", "wd_in;\n   input  [BITS-1:0]        w_mask_in;\n", 1)
+        assert text.count("w_mask_in") == 4
     return text
 
 
@@ -604,6 +616,37 @@ def test_model_behaves_like_fakeram(tmp_path):
     # the comparison notices a wrong model
     wrong = ours.replace("mem[addr_in] <= wd_in", "mem[addr_in] <= wd_in ^ 8'h01")
     assert wrong != ours and compare(tmp_path, wrong, fakeram(), NAMES) > 100
+
+
+@needs_orfs
+@needs("iverilog", "vvp")
+@pytest.mark.parametrize("bits,ours,every", [(1, "m", "m"), (4, "m[1:0]", "{{4{m[1]}}, {4{m[0]}}}"),
+                                             (8, "m[0]", "{8{m[0]}}")])
+def test_mask_behaves_like_fakeram(tmp_path, bits, ours, every):
+    """FakeRAM gets a mask bit for every bit. Where several bits share one, that is the same for all of them."""
+    model, mask = verilog.model(description(mask=bits)), (f", .w_mask_in({ours})", f", .w_mask_in({every})")
+    assert compare(tmp_path, model, fakeram(mask=True), NAMES, mask=mask) == 0
+    assert compare(tmp_path, model.replace("~mask", "mask"), fakeram(mask=True), NAMES, mask=mask) > 100
+
+
+@needs("iverilog", "yosys", "verilator")
+def test_views_with_a_mask(tmp_path):
+    """Lint, a blackbox for yosys from the Liberty file, and the constraints of the mask."""
+    m = description(mask=4)
+    assert m.pin_names()[16:18] == ["w_mask_in[0]", "w_mask_in[1]"]
+    (tmp_path / "ram.v").write_text(verilog.model(m))
+    (tmp_path / "ram.lib").write_text(liberty.text(m))
+    code, out = run("verilator", "--lint-only", "-Wno-fatal", "-Wno-DECLFILENAME", "ram.v", cwd=tmp_path)
+    assert code == 0 and "%Error" not in out, out
+    script = "read_liberty -lib ram.lib; select -assert-count 1 =made_up_64x8/i:w_mask_in =made_up_64x8/s:2 %i"
+    code, out = run("yosys", "-p", script, cwd=tmp_path)
+    assert code == 0, out[-2000:]
+    mask = liberty.text(m).split("bus(w_mask_in)")[1].split("bus(")[0]
+    assert "made_up_64x8_MASK" in mask
+    values = [set(re.findall(r"[\d.]+", v)) for v in re.findall(r"values \((.*)\)", mask)]
+    assert values[:4] == [{"0.051"}, {"0.051"}, {"0.012"}, {"0.012"}]
+    with pytest.raises(ValueError, match="setup must be given for wd_in, w_mask_in"):
+        check(replace(m, timing=TIMING))
 
 
 @needs_orfs
@@ -651,6 +694,11 @@ def test_verilator_accepts_both_files(files, tmp_path):
     for name in (".v", "_blackbox.sv"):
         code, out = run("verilator", "--lint-only", "-Wno-fatal", "-Wno-DECLFILENAME", files[name], cwd=tmp_path)
         assert code == 0 and "%Error" not in out, out
+
+
+def test_mask_has_to_fit_the_bits():
+    with pytest.raises(ValueError, match="8 bits cannot share mask bits by 3"):
+        check(description(mask=3))
 
 
 def test_liberty_and_verilog_check_the_description():

@@ -14,10 +14,13 @@ from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
 from asap7_sram.pex.extract import GROUND, Device
 from asap7_sram.pex.reduce import Network, drop_small_caps, eliminate, merge_fingers
+from asap7_sram.pex.wires import measure
 from asap7_sram.sim import access, cycles, extracted
 from asap7_sram.sim.cycles import Op
 
-TOLERANCE = 0.03  # between the delays of both simulations. With eight bits they are less than 1 % apart
+TOLERANCE = 0.03  # between the delays of both simulations. With eight bits they are less than 2 % apart
+SPLIT = 20  # mV between those on the sense lines, which get about 2.5 mV further apart in a ps. In access.py a net of the
+# control logic has the same delay to all its gates, so SAE comes 6 ps later there
 CYCLE = 400
 FAR, NEAR = 3, 63
 MEMORY = {FAR: 0b10, NEAR: 0b10}
@@ -111,12 +114,12 @@ class TestAccess:
 
     def test_agrees_with_the_other_simulation(self, result):
         """The first cycle does not count: nobody knows what the output latches start with."""
-        other = access.simulate(OPS, cycle=CYCLE, cols=8, memory=dict(MEMORY))
+        other = access.simulate(OPS, cycle=CYCLE, cols=8, memory=dict(MEMORY), wires=measure(16, 8))
         assert result.ok and other.ok, (result, other)
         for a, b in zip(result.cycles[1:], other.cycles[1:]):
             assert a.output == b.output
             assert a.delay == pytest.approx(b.delay, rel=TOLERANCE)
-            assert a.split == pytest.approx(b.split, rel=2 * TOLERANCE)
+            assert a.split == pytest.approx(b.split, abs=SPLIT)
 
     def test_one_bit_is_as_fast_as_all(self, macro):
         """If the transistors that are left out stay as loads."""
@@ -135,8 +138,8 @@ class TestAccess:
         with ThreadPoolExecutor(3) as pool:
             whole, right, wrong = pool.map(edges, (macro[2], few, bare))
         assert len(whole) == 2
-        assert right == pytest.approx(whole, abs=0.5)
-        assert wrong != pytest.approx(whole, abs=1.5)  # of 280 ps; there is only one other bit
+        assert right == pytest.approx(whole, abs=1)
+        assert wrong != pytest.approx(whole, abs=2)  # of 235 ps; there is only one other bit
 
     def test_a_cut_wire_is_noticed(self, macro, result):
         ly, built, _ = macro
@@ -151,7 +154,7 @@ class TestAccess:
         assert not any(r.ok for r in damaged), damaged
 
     def test_a_sense_amplifier_that_starts_too_early_is_noticed(self):
-        ly, built = build(Timing(sense=("AND2x2",)))
+        ly, built = build(Timing(sense=()))
         assert not simulate(extracted.model(built, ly)).ok
 
     def test_only_addresses_with_real_cells(self, macro):

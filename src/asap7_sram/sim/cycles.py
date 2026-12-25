@@ -6,6 +6,7 @@ Nodes have the names of access.py: wl{row}_{bit}, PCHB_{bit}, BL{bit}_{column}_{
 import bisect
 from dataclasses import dataclass
 
+from .. import macro
 from ..circuits import MUX
 
 RD_LOAD = 5.0  # fF on every output
@@ -24,6 +25,7 @@ class Op:
     data: int = 0
     we: bool = False
     ce: bool = True
+    mask: int = -1  # the write mask, if there is one. By default all of it is 1
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,8 @@ class Cycle:
 @dataclass(frozen=True)
 class Result:
     cycles: list[Cycle]
-    margins: dict[str, float]  # ps, the smallest over all accesses for each rule in RULES; negative is wrong
+    margins: dict[str, float]  # ps, the smallest over all accesses for each rule in RULES and for WRITTEN; negative is
+    # wrong
     kept: bool  # every modelled cell holds what it should at the end
     glitch: float  # V, the most gate drive on a wordline or mux line that is not addressed
 
@@ -64,6 +67,7 @@ RULES = {
     "write mux off before precharge on": ("WY", "PCHB"),
     "sense amplifier off before sense precharge on": ("SAE", "SPCB"),
 }
+WRITTEN = "cell flipped before write mux or wordline off"  # one more, for the writes that change a bit
 
 
 def clock(count: int, cycle: float, high: float = 0.5, slew: float = SLEW,
@@ -143,13 +147,28 @@ class Waves:
         return out
 
 
+def switching(rows: int) -> list[int]:
+    """The rows whose wordline driver has a switching input when only the first and the last row are addressed: those
+    that share XA or XB with one of them."""
+    a, _ = macro.predecode(rows)
+    return [r for r in range(rows) if any(r % a == n % a or r // a == n // a for n in (0, rows - 1))]
+
+
+def written(op: Op, old: int, mask: int | None) -> int:
+    """What a write leaves in a word. `mask` is how many bits share a bit of the write mask, or None without one."""
+    if not mask:
+        return op.data
+    picked = sum(1 << b for b in range((op.data | old).bit_length()) if op.mask >> b // mask & 1)
+    return op.data & picked | old & ~picked
+
+
 def probes(rows: int, bits: tuple[int, ...]) -> list[str]:
     """The nodes that `judge` looks at."""
     real = (0, rows - 1)
     near, far = bits[0], bits[-1]
     nodes = [f"{n}_{b}" for b in (near, far) for n in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY")
                                                                                 for c in range(MUX)))]
-    nodes += [f"wl{r}_{b}" for r in real for b in (near, far)] + [f"wl{r}_0" for r in range(rows) if r not in real]
+    nodes += [f"wl{r}_{b}" for r in real for b in (near, far)] + [f"wl{r}_0" for r in switching(rows) if r not in real]
     nodes += [f"{n}{b}" for b in bits for n in ("rd", "rdl", "rdlb")]
     nodes += [f"{n}{b}_{c}_{i}" for b in bits for c in range(MUX) for n in ("BL", "BLB") for i in (0, 4)]
     nodes += [f"{q}{r}_{b}_{c}" for r in real for b in bits for c in range(MUX) for q in ("q", "qb")]
@@ -157,11 +176,12 @@ def probes(rows: int, bits: tuple[int, ...]) -> list[str]:
 
 
 def judge(w: Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...], memory: dict[int, int],
-           vdd: float, stop: float, first: float = START) -> Result:
+          vdd: float, stop: float, first: float = START, mask: int | None = None) -> Result:
     """What happened in a simulation up to `stop`. `memory` is what the real rows held at the start; it is
-    changed to what they should hold at the end. Wordlines without real cells can be missing in `w`."""
+    changed to what they should hold at the end. Wordlines without real cells can be missing in `w`. `mask` is that of
+    `written`."""
     real, near, far = (0, rows - 1), bits[0], bits[-1]
-    mask, nodes = sum(1 << b for b in bits), list(w.v)
+    modelled, nodes = sum(1 << b for b in bits), list(w.v)
     spans = {}
     for line in ("PCHB", "SPCB", "SAE", "YB", "WY", "WL"):
         names = ([f"wl{r}_{b}" for r in real for b in (near, far)] if line == "WL" else
@@ -169,20 +189,23 @@ def judge(w: Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...
         low = line in ("PCHB", "SPCB", "YB")
         spans[line] = w.active(names, vdd - THRESHOLD if low else THRESHOLD, not low)
 
-    cycles, last = [], None
+    cycles, last, in_time = [], None, float("inf")
     for i, op in enumerate(ops):
         edge = first + i * cycle
-        expected = memory[op.addr] & mask if op.ce else last
+        expected = memory[op.addr] & modelled if op.ce else last
         if op.ce and op.we:
-            memory[op.addr] = op.data
+            old, memory[op.addr] = memory[op.addr], written(op, memory[op.addr], mask)
+            for b in (near, far):
+                if (old ^ memory[op.addr]) >> b & 1:
+                    in_time = min(in_time, _write_margin(w, op, b, edge, edge + cycle))
         cycles.append(_cycle(w, op, edge, cycle, bits, spans, vdd, expected))
         last = expected
     accesses = [op for op in ops if op.ce]
-    margins = {rule: _margin(spans, *pair, accesses) for rule, pair in RULES.items()}
+    margins = {rule: _margin(spans, *pair, accesses) for rule, pair in RULES.items()} | {WRITTEN: in_time}
     kept = all((w.at(f"q{r}_{b}_{c}", stop) - w.at(f"qb{r}_{b}_{c}", stop))
                * (1 if memory[MUX * r + c] >> b & 1 else -1) > 0.9 * vdd
                for r in real for b in bits for c in range(MUX))
-    glitch = max([0.0, *(max(w.v[n]) for n in (f"wl{r}_0" for r in range(rows) if r not in real) if n in w.v)])
+    glitch = max([0.0, *(max(w.v[n]) for n in (f"wl{r}_0" for r in switching(rows) if r not in real) if n in w.v)])
     writes = [op for op in accesses if op.we]
     for line, which, values in (("WL", accesses, real), ("YB", accesses, range(MUX)), ("WY", writes, range(MUX))):
         for (a, b), op in zip(spans[line], which):  # while the addressed one is on
@@ -210,6 +233,19 @@ def _margin(spans, first: str, second: str, accesses: list[Op]) -> float:
     elif first == "WY":
         b = [b[i] for i in which]
     return min((y[0] - x[1] for x, y in zip(a, b)), default=float("inf"))
+
+
+def _write_margin(w: Waves, op: Op, bit: int, start: float, stop: float) -> float:
+    """Time from when the two sides of a cell cross until its write mux or its wordline turns off, or -inf if they do
+    not cross while both are on."""
+    row, col = divmod(op.addr, MUX)
+    ends = [next((b for a, b in w.active([line], THRESHOLD, True) if start < a < stop), start)
+            for line in (f"WY{col}_{bit}", f"wl{row}_{bit}")]
+    sides = [w.v[f"{q}{row}_{bit}_{col}"] for q in ("q", "qb")]
+    apart = [a - b for a, b in zip(*sides)]
+    first, last = w.index(start), w.index(min(ends))
+    crossed = next((w.t[i] for i in range(first, last) if apart[i] * apart[first] <= 0), None)
+    return float("-inf") if crossed is None else min(ends) - crossed
 
 
 def _cycle(w: Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float, expected) -> Cycle:

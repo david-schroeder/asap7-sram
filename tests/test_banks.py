@@ -12,7 +12,7 @@ from asap7_sram import banks, control, geom, macro_layout, tech, views
 from asap7_sram.banks import Bank
 from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import assembly, openroad
-from asap7_sram.pex.wires import LENGTHS_64
+from asap7_sram.pex.wires import LENGTHS_64, LENGTHS_128
 from asap7_sram.sim import banks as sim
 from asap7_sram.sim.cycles import Op
 from asap7_sram.verify import drc, lvs
@@ -38,10 +38,28 @@ def test_an_access_starts_in_the_addressed_bank_only(bank):
 
 
 @needs_pdk
+def test_one_access_per_clock_edge_without_a_latch_for_ce():
+    """It goes on when ce is gone, and ce does not start one while clk is high."""
+    n = banks.control_logic(16, Bank(0, 2))
+    idle = {"VDD": 1, "wen": 1, "actn": 1, "donen": 1, "again": 1, "clk": 0, "ce": 1, "we": 0}
+    v = settle(n, {**settle(n, idle), "clk": 1}, ("s0",))
+    assert v["act"] and v["pick"]
+    v = settle(n, {**v, "ce": 0}, ("s0",))
+    assert v["act"] and not v["pick"] and not v["set"]
+    v = settle(n, v)
+    assert not v["act"] and v["actn"]
+    assert not settle(n, {**v, "ce": 1})["act"]
+    late = settle(n, {**settle(n, {**idle, "ce": 0}), "clk": 1})
+    assert not settle(n, {**late, "ce": 1})["act"]
+
+
+@needs_pdk
 @pytest.mark.parametrize("bank", BANKS, ids=str)
 def test_every_net_has_one_driver(bank):
     """As in test_control.py. Only the last bank drives rd_out, from its own line and those of all others."""
-    for n in (banks.control_logic(16, bank), banks.bit_slice(bank)):
+    for n in (banks.control_logic(16, bank), banks.control_logic(64, bank, control.timing(64), cols=72),
+              banks.control_logic(128, bank, control.timing(128), cols=72), banks.bit_slice(bank),
+              banks.bit_slice(bank, masked=True)):
         driven = Counter(net for g in n.gates for pin, net in g.nets.items() if pin in control.OUTPUTS)
         used = {net for g in n.gates for pin, net in g.nets.items() if pin not in control.OUTPUTS}
         assert set(driven.values()) == {1}
@@ -55,12 +73,14 @@ def test_every_net_has_one_driver(bank):
 
 
 @pytest.mark.parametrize("words,bits,number,count", [(256, 36, 1, 2), (264, 8, 2, 1), (512, 18, 2, 1), (512, 32, 2, 2),
-                                                     (1024, 8, 4, 1), (1024, 32, 4, 2)])
+                                                     (1024, 8, 4, 1), (1024, 32, 4, 2), (512, 37, 1, 4),
+                                                     (512, 72, 1, 4), (1028, 8, 4, 1), (2048, 32, 4, 2)])
 def test_choice_of_the_split(words, bits, number, count):
+    """Up to 4 banks of 64 rows, and taller arrays only for what does not fit there."""
     assert assembly.split(words, bits) == (number, count)
 
 
-@pytest.mark.parametrize("words,bits", [(1028, 8), (512, 37)])
+@pytest.mark.parametrize("words,bits", [(2052, 8), (1024, 37), (512, 145)])
 def test_impossible_sizes_are_rejected(words, bits):
     with pytest.raises(ValueError):
         assembly.split(words, bits)
@@ -80,13 +100,25 @@ def four():
     return build(256, 3, number=4, count=2)
 
 
-@pytest.fixture(scope="module", params=["four", "two", "two of one array, with LVT cells"])
+@pytest.fixture(scope="module")
+def masked():
+    """The same with a mask bit for every bit."""
+    return build(256, 3, number=4, count=2, mask=1)
+
+
+@pytest.fixture(scope="module")
+def shared():
+    """One mask bit for the bits of both arrays of a bank, and in two banks."""
+    return build(128, 4, number=2, count=2, mask=4)
+
+
+@pytest.fixture(scope="module", params=["four", "masked", "shared", "two", "two of one array, with LVT cells"])
 def macro(request):
     if request.param == "two":
         return build(128, 4, number=2, count=2)
-    if request.param != "four":
+    if request.param.startswith("two of one"):
         return build(128, 3, number=2, count=1, lvt=True)
-    return request.getfixturevalue("four")
+    return request.getfixturevalue(request.param)
 
 
 def markers(ly, cell, path):
@@ -113,10 +145,12 @@ def test_macro_matches(macro):
 @needs_pdk
 @needs_openroad
 @needs_klayout
-def test_large_banks(tmp_path):
-    """1024 words, in as many banks as `split` says. All free M4 tracks beside a bit's columns are taken."""
-    ly, built, ref = build(1024, 4, control.timing(64))
-    assert (built.banks, len(built.arrays), built.arrays[0].block.plan.rows) == (4, 4, 64)
+@pytest.mark.parametrize("rows,split", [(64, {}), (128, {"number": 2, "count": 1})])
+def test_large_banks(rows, split, tmp_path):
+    """1024 words, first in as many banks as assembly.split says. With 4 of them and a mask bit for every bit, all
+    free M4 tracks beside a bit's columns are taken."""
+    ly, built, ref = build(1024, 4, mask=1, **split)
+    assert (built.banks * rows, len(built.arrays), built.arrays[0].block.plan.rows) == (256, built.banks, rows)
     res = lvs.check(ly, built.cell, *ref)
     assert res.match, res.log[:20]
     found = markers(ly, built.cell, tmp_path)
@@ -129,7 +163,7 @@ def test_views_accept_the_layout(macro, tmp_path):
     ly, built, _ = macro
     m = macro_layout.description(built)
     views.check(m)
-    assert (m.words, m.bits) == (built.words, built.bits)
+    assert (m.words, m.bits, m.mask) == (built.words, built.bits, built.mask)
     assert all(p.name.startswith("MADE_UP_") for p in views.write(m, ly, built.cell, tmp_path))
     assert all(built.cell.bbox_per_layer(ly.layer(*tech.LAYERS[name])).empty() for name in ("v4", "m5"))
 
@@ -158,10 +192,11 @@ def test_lines_between_banks_are_no_longer_than_the_macro(macro):
 @needs_pdk
 @needs_openroad
 def test_outputs_keep_away_from_the_tie_of_a_spare_bit(macro):
-    """It is as long as the array, on the track of wd_in, and any of the bits could be the spare one."""
+    """It is as long as the array, on the track of wd_in or the mask, and any of the bits could be the spare one."""
     _, built, _ = macro
     for a in (a for a in built.arrays if a.bank.last):
-        ties = [a.block.pins[f"wd_in[{i}]"][0] for i in range(a.block.bits)]
+        signals = ("wd_in", "w_mask_in") if built.mask == 1 else ("wd_in",)
+        ties = [a.block.pins[f"{signal}[{i}]"][0] for i in range(a.block.bits) for signal in signals]
         for i in range(a.block.bits):
             y = a.block.pins[f"rd_out[{i}]"][0][1]
             assert all(abs(y - tie[1]) > 48 for tie in ties)
@@ -190,6 +225,25 @@ def test_open_wire_between_banks_fails_lvs(four, name, bank):
     a = next(a for a in built.arrays if a.bank.last)
     _, y0, _, y1 = a.rect(a.block.pins[f"{name}[0]"][0])
     assert not lvs.check(*without(ly, built.cell, "m4", cut(built, bank, y0, y1)), *ref).match
+
+
+@needs_pdk
+@needs_openroad
+@pytest.mark.parametrize("bank", [1, 3])
+def test_open_mask_between_banks_fails_lvs(masked, bank):
+    ly, built, ref = masked
+    assert lvs.check(*without(ly, built.cell, "m4"), *ref).match
+    _, y0, _, y1 = built.pins["w_mask_in[0]"][0]
+    assert not lvs.check(*without(ly, built.cell, "m4", cut(built, bank, y0, y1)), *ref).match
+
+
+@needs_pdk
+@needs_openroad
+def test_open_shared_mask_fails_lvs(shared):
+    ly, built, ref = shared
+    assert lvs.check(*without(ly, built.cell, "m4"), *ref).match
+    _, y0, _, y1 = built.pins["w_mask_in[0]"][0]
+    assert not lvs.check(*without(ly, built.cell, "m4", cut(built, 1, y0, y1)), *ref).match
 
 
 @needs_pdk
@@ -253,6 +307,14 @@ def without_gate(bank: Bank, net: str, instead: str) -> control.Netlist:
     return n
 
 
+def without_held() -> control.Netlist:
+    """The control logic of 128 rows where only ACT itself closes its loop."""
+    n = banks.control_logic(128, Bank(0, 4), control.timing(128, 64), cols=64)
+    n.gates = [replace(g, nets={p: "act" if x == "held" else x for p, x in g.nets.items()}) for g in n.gates
+               if g.nets.get("Y") != "held"]
+    return n
+
+
 @pytest.fixture(scope="module")
 def accesses():
     """Write in one bank, read others back to back, nothing for a cycle, write where the last read was."""
@@ -263,9 +325,18 @@ def accesses():
         memory = {a: 1, b: 1, **{address(k, 0): 3 for k in middle}}
         return lambda: sim.simulate(ops, corner, cycle, last + 1, memory=memory, **more)
 
+    def write(mask, cols):
+        """The same word in two banks, first one bit of each, then all, with a short pulse of clk. The outermost two
+        bits are modelled, and `mask` bits share one of the mask."""
+        near, far = address(0, 15), address(1, 15)
+        first, last, both = 1, 1 << (cols // 4 - 1) // mask, (1 << cols // 4) - 1
+        ops = [Op(near, both, we=True, mask=first), Op(far, both, we=True, mask=last), Op(near), Op(far),
+               Op(near, both, we=True), Op(near), Op(far)]
+        return lambda: sim.simulate(ops, "TT", 420, 2, cols=cols, mask=mask, high=120 / 420)
+
     clocked = {k: without_gate(Bank(k, 2), "bank_clk", "late_clk") for k in (0, 1)}
     return run({"TT": job("TT", 420, 1, ()), "SS": job("SS", 560, 1, ()), "FF": job("FF", 360, 1, ()),
-                "4 banks": job("TT", 450, 3, (1, 2)),
+                "4 banks": job("TT", 450, 3, (1, 2)), "own mask": write(1, 8), "shared mask": write(2, 16),
                 "register always clocked": job("TT", 420, 1, (), logic=clocked)})
 
 
@@ -283,6 +354,15 @@ def test_reads_come_from_the_bank_that_was_addressed(accesses, case):
 
 @needs_pdk
 @needs_sim
+@pytest.mark.parametrize("case,last", [("own mask", 2), ("shared mask", 8)])
+def test_the_mask_reaches_every_bank(accesses, case, last):
+    r = accesses[case]
+    assert r.ok, r
+    assert [c.output for c in r.cycles] == [0, 0, 1, last, 1, last + 1, last]
+
+
+@needs_pdk
+@needs_sim
 def test_register_without_a_gated_clock_loses_the_output(accesses):
     r = accesses["register always clocked"]
     assert r.kept and not r.ok
@@ -294,13 +374,15 @@ def selections():
     """The hold time is shortest next to the pins of a small macro, and the setup time at the far end of a large one.
     These are 4 banks of 64 and of 128 rows, both with the control logic's wires in an array of 64 rows."""
     def job(corner, bank, **more):
-        return lambda: sim.select(corner, bank, pitch=17.7 if bank else 10.75, cycle=560 if corner == "SS" else 420,
-                                  wires=LENGTHS_64, **more)
+        return lambda: sim.select(corner, bank, cycle=560 if corner == "SS" else 420,
+                                  **{"pitch": 17.7 if bank else 10.75, "wires": LENGTHS_64, **more})
 
+    tall = {"hold": 40.0, "rows": 128, "pitch": 17.7, "wires": LENGTHS_128}
     return run({**{(c, k): job(c, k) for c in ("TT", "SS", "FF") for k in (0, 3)},
                 "late": job("TT", 3, setup=10.0), "short": job("SS", 0, hold=10.0),
                 "shorter": job("SS", 0, hold=40.0),
-                "register without delay": job("SS", 0, hold=40.0, logic=without_gate(Bank(0, 4), "picked", "pick"))})
+                "register without delay": job("SS", 0, hold=40.0, logic=without_gate(Bank(0, 4), "picked", "pick")),
+                "128 rows": job("SS", 0, **tall), "128 rows without held": job("SS", 0, logic=without_held(), **tall)})
 
 
 @needs_pdk
@@ -314,8 +396,9 @@ def test_the_bank_is_picked_in_time(selections, corner, bank):
 
 @needs_pdk
 @needs_sim
-@pytest.mark.parametrize("case", ["late", "short", "register without delay"])
-def test_picking_the_bank_can_fail(selections, case):
-    """The register's delay is worth more than 10 ps of hold time: with it 40 ps are enough, without it they are not."""
-    assert selections["shorter"].ok
+@pytest.mark.parametrize("case,good", [("late", ("TT", 3)), ("short", ("SS", 0)), ("register without delay", "shorter"),
+                                       ("128 rows without held", "128 rows")])
+def test_picking_the_bank_can_fail(selections, case, good):
+    """The delay before the register and the gate that closes the loop of ACT both save 10 ps of hold time."""
+    assert selections[good].ok
     assert not selections[case].ok

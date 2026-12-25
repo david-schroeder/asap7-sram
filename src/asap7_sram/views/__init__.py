@@ -2,7 +2,8 @@
 
 A `Macro` describes what the layout does not say: size, pins, timing and power. lef.py, liberty.py and
 verilog.py turn it into files; `write` makes all of them. Pin names and cycle behaviour are FakeRAM's:
-rd_out, wd_in, addr_in, we_in, ce_in and clk, everything on the rising edge of clk.
+rd_out, wd_in, addr_in, we_in, ce_in and clk, everything on the rising edge of clk. A write mask is
+w_mask_in, where 1 means that a bit is written. FakeRAM has a mask bit for every bit; here several can share one.
 
 Lengths are nm, with the lower left corner of the outline at (0, 0). Everything else has the units of
 the FakeRAM Liberty files: ns, pF, V, uW and pJ.
@@ -46,7 +47,7 @@ class Timing:
     loads: tuple[float, ...]  # pF, output loads of the tables
     clk_to_out: Table  # ns, [slew of clk][load]
     out_slew: tuple[float, ...]  # ns, [load]
-    setup: dict[str, float | Table]  # ns for each of INPUTS; a table is [slew of clk][slew of the pin]
+    setup: dict[str, float | Table]  # ns for each of Macro.data_inputs; a table is [slew of clk][slew of the pin]
     hold: dict[str, float | Table]
     min_period: float  # ns
     constraint_slews: tuple[float, ...] = ()  # ns, transitions of the tables in setup and hold if not `slews`
@@ -68,7 +69,7 @@ class Power:
     """Energy is what the supply delivers, without what charges the load on the outputs and without leakage."""
     leakage: float  # uW
     cycle_energy: float | dict[str, float]  # pJ in every clock cycle, all of it at the rising edge; or one per CYCLES
-    input_energy: float | dict[str, float]  # pJ for each change of another input; or one for each of INPUTS
+    input_energy: float | dict[str, float]  # pJ for each change of another input; or one for each of data_inputs
     clk_cap: float  # pF
     input_cap: float | dict[str, float]  # pF, the same way
 
@@ -94,6 +95,7 @@ class Macro:
     old_data_on_write: bool = True
     made_up: str | None = None  # what in here is invented; goes into every file and file name
     note: str = ""  # where the numbers come from
+    mask: int | None = None  # how many bits share a bit of w_mask_in, or None without one
 
     @property
     def corner(self) -> str:
@@ -107,9 +109,15 @@ class Macro:
     @property
     def signals(self) -> dict[str, tuple[int | None, str]]:
         """Signal -> (bits, or None for a single wire; direction), in FakeRAM's order."""
-        return {"rd_out": (self.bits, "output"), "wd_in": (self.bits, "input"),
+        mask = {"w_mask_in": (self.bits // self.mask, "input")} if self.mask else {}
+        return {"rd_out": (self.bits, "output"), "wd_in": (self.bits, "input"), **mask,
                 "addr_in": (self.address_bits, "input"), "we_in": (None, "input"),
                 "ce_in": (None, "input"), "clk": (None, "input")}
+
+    @property
+    def data_inputs(self) -> list[str]:
+        """All inputs but clk."""
+        return [n for n in self.signals if n in (*INPUTS, "w_mask_in")]
 
     def pin_names(self) -> list[str]:
         names = []
@@ -124,6 +132,11 @@ class Macro:
             lines += ["*** NOT A REAL MACRO. ONLY FOR TESTING THE GENERATOR. ***",
                       f"*** Made up: {self.made_up} ***"]
         return lines + ([self.note] if self.note else [])
+
+
+def name(words: int, bits: int, mask: int | None = None) -> str:
+    """How a macro is called."""
+    return f"asram_{words}x{bits}{f'_m{mask}' if mask else ''}"
 
 
 def check(macro: Macro) -> None:
@@ -147,6 +160,8 @@ def _size_errors(m: Macro) -> list[str]:
         bad.append(f"{m.words} words is not a power of two, so some addresses would lead nowhere")
     if m.bits < 1:
         bad.append(f"{m.bits} bits")
+    if m.mask and (m.mask < 1 or m.bits % m.mask):
+        bad.append(f"{m.bits} bits cannot share mask bits by {m.mask}")
     if m.width <= 0 or m.height <= 0 or m.width % 1 or m.height % 1:
         bad.append(f"the outline of {m.width} x {m.height} nm is not on the 1 nm grid of the LEF")
     return bad
@@ -211,15 +226,15 @@ def _number_errors(m: Macro) -> list[str]:
         bad.append("clk_to_out falls with a rising load")
     table("out_slew", (t.out_slew,), 1, len(t.loads))
     for kind in ("setup", "hold"):
-        if set(getattr(t, kind)) != set(INPUTS):
-            bad.append(f"{kind} must be given for {', '.join(INPUTS)}")
+        if set(getattr(t, kind)) != set(m.data_inputs):
+            bad.append(f"{kind} must be given for {', '.join(m.data_inputs)}")
         else:
-            for pin in INPUTS:
+            for pin in m.data_inputs:
                 n = len(t.constraint_index)
                 table(f"{kind} of {pin}", t.constraint(kind, pin), n, n, negative=True)
     values = {"min_period": t.min_period, "leakage": p.leakage, "clk_cap": p.clk_cap, "voltage": m.voltage}
     values |= {k: v for k, v in (("min_high", t.min_high), ("min_low", t.min_low)) if v is not None}
-    for name, keys in (("cycle_energy", CYCLES), ("input_energy", INPUTS), ("input_cap", INPUTS)):
+    for name, keys in (("cycle_energy", CYCLES), ("input_energy", m.data_inputs), ("input_cap", m.data_inputs)):
         value = getattr(p, name)
         if not isinstance(value, dict):
             values[name] = value

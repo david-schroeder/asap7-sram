@@ -4,8 +4,9 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
-is clean and matches its netlist. The timing and power in its views come from simulations of the extracted layout, and
-a small design with four of the macros goes through OpenROAD-flow-scripts (ORFS) from synthesis to final timing.
+is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 250 ps from clock to output
+at TT and 0.7 V. The timing and power in its views come from simulations of the extracted layout. **At the moment
+these results are missing**, because the layout has changed since they were made, so its views are marked as made up.
 Nothing has been measured on silicon, and the PDK is a predictive one that nobody can manufacture.
 
 | | |
@@ -13,14 +14,15 @@ Nothing has been measured on silicon, and the PDK is a predictive one that nobod
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
-| Write mask | optional, one bit of it per bit of data; makes the circuits 54 nm wider |
-| Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 64 × 72 |
-| Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm. DRC clean, and LVS matches |
-| More words | 2 or 4 banks of 1 or 2 arrays, so far up to 1024 words of 36 bits. 512 × 32: 21.5 × 35.4 µm, 1024 × 32: 43.1 × 35.8 µm. DRC clean, and LVS matches |
-| Clock to output | 310 ps at TT, 459 ps at SS, 229 ps at FF, simulated from the layout, with margins, see below |
-| Shortest cycle | 437 ps at TT, 653 ps at SS, 323 ps at FF |
-| Clock to output for 256 words | before margins and at 0.7 V at every corner: 369 ps at TT, 432 ps at SS, 323 ps at FF for one array of 64 × 60, without the wires between the arrays; 336, 390 and 297 ps with `--lvt` |
-| The same with banks | 385 ps at TT, 452 ps at SS, 336 ps at FF for 512 × 32, and 407, 478 and 355 ps for 1024 × 32, from the pin for clk on; one of their arrays alone takes 367, 429 and 321 ps |
+| Write mask | optional, one bit of it for every bit of data or for a group of bits, as `w_mask_in` like in FakeRAM; makes the circuits 54 nm wider, and with a bit for every bit of data each array of a macro with banks 0.43 µm |
+| Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 128 × 72 |
+| Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 256 × 122: 43.1 × 35.8 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm. DRC clean, and LVS matches |
+| More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 36.2 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.7 µm. DRC clean, and LVS matches |
+| Clock to output | 250 ps at TT, 299 ps at SS, 214 ps at FF, 0.7 V |
+| The same for 256 words | 335 ps at TT, 396 ps at SS, 289 ps at FF for one array of 64 × 60, without the wires between the arrays; 309, 364 and 269 ps with `--lvt` |
+| The same for 512 words | 418 ps at TT, 494 ps at SS, 363 ps at FF for one array of 128 × 72; 392, 460 and 342 ps with `--lvt` |
+| The same with banks | 355 ps at TT, 422 ps at SS, 306 ps at FF for 512 × 32, 377, 450 and 324 ps for 1024 × 32, and 459, 549 and 396 ps for 2048 × 32, from the pin for clk on |
+| Shortest cycle | 320 ps at TT, 380 ps at SS, 270 ps at FF, 0.7 V |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
@@ -43,7 +45,8 @@ asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
-                                    # OpenROAD); --lvt for a faster one with more leakage, --words 1024 for banks
+                                    # OpenROAD); --lvt for a faster one with more leakage, --words 1024 for banks,
+                                    # --mask 9 for a write mask with one bit for every 9 bits of data
 asram characterize --words 256 --bits 57   # simulate a macro's timing and power, about two hours for this one, needs 2 GB
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
@@ -61,6 +64,8 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 layout, one set of models and one version of the simulation code. If any of them changes, or if there is no file,
 `asram macro` says so and writes views with made-up numbers, whose names start with `MADE_UP_`, until `asram characterize`
 has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them.
+
+The numbers in this table are those of the 64 × 8 macro before its control logic was made faster:
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|
@@ -94,8 +99,8 @@ make -C $ORFS/flow DESIGN_CONFIG=$PWD/examples/orfs/config.mk WORK_HOME=$PWD/bui
 
 `CORNER=TC` or `WC` picks another corner than the platform's default BC, which is FF, and `CLOCK_PERIOD_PS` another
 period. The flow needs no change. At these periods it ends without timing violations and without errors from the
-router, and the power grid reaches every supply strap of the macros. These results are from views that still had a margin
-of 17 % on delays and cycles:
+router, and the power grid reaches every supply strap of the macros. These results are from that slower macro, too, and
+from views that still had a margin of 17 % on delays and cycles:
 
 | Corner | Clock | Power | Power with FakeRAM | Setup slack | Setup slack with FakeRAM |
 |---|---|---|---|---|---|
@@ -114,9 +119,8 @@ in this design, because the flow found no place for them at 45 %.
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
 5. ~~First macro: 64 × 8, 4:1 column mux~~
 6. ~~LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts~~
-7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, control logic for
-   128 rows and for write masks (the arrays and their circuits exist), a timing chosen by size, other column muxes, and
-   one read plus one write per cycle
+7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, ~~control logic for 128 rows
+   and for write masks~~, ~~a timing chosen by size~~, other column muxes, and one read plus one write per cycle
 
 ## Limits of the checks
 
@@ -132,7 +136,7 @@ in this design, because the flow found no place for them at 45 %.
 - `asram extract` finds wire and contact resistance and capacitance, compared with OpenRCX and with the PDK's own
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
-  lengths in the 64 × 8 macro with the values of an average wire.
+  lengths in the layout (`pex/wires.py`) with the values of an average wire.
 - The sense amplifier's 30 mV offset in the simulations is an assumption. The views have no margin for other mismatch,
   nor for the drop on the supply wires, which are ideal in all simulations.
 

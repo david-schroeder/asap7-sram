@@ -14,7 +14,7 @@ from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
 from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
 from asap7_sram.pex.values import measure, values
-from asap7_sram.pex.wires import LENGTHS, LENGTHS_64
+from asap7_sram.pex.wires import LENGTHS, LENGTHS_64, LENGTHS_128
 from asap7_sram.pex.wires import measure as measure_wires
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
@@ -307,14 +307,17 @@ def test_every_wire_of_the_control_logic_has_a_length():
         return {net for n in netlists for g in n.gates for net in g.nets.values()}
 
     assert nets(control.control(16), control.bit_slice()) == LENGTHS.keys()
-    longer = control.Timing(sense=("AND2x2",) * 4)
-    assert nets(control.control(16, longer), control.bit_slice()) - LENGTHS.keys() == {"s3"}
-    assert nets(control.control(64, control.timing(64)), control.bit_slice()) == LENGTHS_64.keys()
+    longer = control.Timing(sense=("AND2x2",) * 2)
+    assert nets(control.control(16, longer), control.bit_slice()) - LENGTHS.keys() == {"s1"}
+    for rows, lengths in ((64, LENGTHS_64), (128, LENGTHS_128)):
+        logic = control.control(rows, control.timing(rows, 72), cols=72)
+        assert nets(logic, control.bit_slice()) == lengths.keys()
 
 
 @needs_pdk
 @pytest.mark.skipif(shutil.which("openroad") is None, reason="openroad not found")
-@pytest.mark.parametrize("size,lengths", [((16, 32), LENGTHS), ((64, 72, True), LENGTHS_64)])
+@pytest.mark.parametrize("size,lengths", [((16, 32), LENGTHS), ((64, 72, True), LENGTHS_64),
+                                          ((128, 72, True), LENGTHS_128)])
 def test_the_wire_lengths_are_up_to_date(size, lengths):
     """Another version of OpenROAD places the cells differently, so only the sum has to be close."""
     now = measure_wires(*size)

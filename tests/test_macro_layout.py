@@ -8,8 +8,8 @@ from conftest import needs_klayout, needs_pdk, without
 
 from asap7_sram import geom, macro_layout, views
 from asap7_sram.cells import BITCELLS
-from asap7_sram.control import SUFFIX, Gate, Netlist, Timing
-from asap7_sram.macro_layout import logic, openroad, stdcells
+from asap7_sram.control import Timing
+from asap7_sram.macro_layout import logic, openroad
 from asap7_sram.macro_layout.floorplan import ROW, TAP
 from asap7_sram.verify import drc, lvs
 
@@ -74,14 +74,16 @@ def test_timing_reaches_the_layout():
 
 
 def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
+    """Also with another number of threads for the router. The placer always has one: in the nearly full rows of the
+    next test it found room for all cells with 8 threads, and not with one."""
     monkeypatch.setattr(openroad, "THREADS", 1)
     files = [geom.write_gds(ly, built.cell, tmp_path / name).read_bytes()
              for name, (ly, built) in {"a.gds": small[:2], "b.gds": build(16, 8)}.items()]
     assert files[0] == files[1]
 
 
-@pytest.mark.parametrize("error,timing", [("DPL-0036", Timing(sense=("AND2x2", "AND3x2"), hold=("HB1xp67",) * 2)),
-                                          ("GPL-0301", Timing(sense=("AND2x2",) * 3 + ("AND3x2",)))])
+@pytest.mark.parametrize("error,timing", [("DPL-0036", Timing(sense=("AND2x2",) * 5, hold=("HB1xp67",) * 2)),
+                                          ("GPL-0301", Timing(sense=("AND2x2",) * 7))])
 def test_nearly_full_rows_get_one_more(error, timing, tmp_path, monkeypatch):
     """Placement fails with either error when the control logic has just enough room by its width."""
     monkeypatch.setattr(macro_layout, "FILL", 1.0)
@@ -114,7 +116,7 @@ def test_undamaged_copy_matches(small):
     assert lvs.check(*without(ly, built.cell, "m1"), *ref).match
 
 
-@pytest.mark.parametrize("net", ["XA0", "XB3", "PCHB", "WY2", "YB1", "SAE", "SPCB", "RDL0", "RDLB1", "D1"])
+@pytest.mark.parametrize("net", ["XA0", "XB3", "WY2", "YB1", "SPCB", "RDL0", "RDLB1", "D1"])
 def test_line_cut_at_the_edge_of_the_data_path_fails_lvs(small, net):
     """Control logic to data path, and from SAE on bit slices to data path."""
     ly, built, ref = small
@@ -122,6 +124,40 @@ def test_line_cut_at_the_edge_of_the_data_path_fails_lvs(small, net):
     # inside the data path, just before its line ends
     cut = (x0 - 30, y0, x0 - 10, y1) if metal == "m2" else (x0, y1 + 10, x1, y1 + 30)
     assert not lvs.check(*without(ly, built.cell, metal, cut), *ref).match
+
+
+@pytest.mark.parametrize("net", ["PCHB", "SAE"])
+@pytest.mark.parametrize("layer", ["m3", "v1", "v2"])
+def test_open_wide_line_fails_lvs(small, net, layer):
+    """The lines that go down to their driver on wide M3, without that or without the vias to the driver."""
+    ly, built, ref = small
+    rects = [r for name, r in built.routes[net].shapes if name == layer]
+    assert not lvs.check(*without(ly, built.cell, layer, *rects), *ref).match
+
+
+@pytest.fixture(scope="module")
+def tall():
+    """128 rows, which have XA on M4 and decode XB in two steps."""
+    ly, built = build(128, 8)
+    return ly, built, macro_layout.reference(built, CELL)
+
+
+@needs_klayout
+def test_128_rows_are_clean_and_match(tall, tmp_path):
+    ly, built, ref = tall
+    res = lvs.check(*without(ly, built.cell, "m4"), *ref)
+    assert res.match, res.log[:20]
+    found = markers(ly, built.cell, tmp_path)
+    assert not found, drc.summary(found)
+    views.write(macro_layout.description(built), ly, built.cell, tmp_path)  # nothing may leave the outline
+
+
+@pytest.mark.parametrize("net", ["XA0", "XA7", "XB15"])
+def test_line_of_128_rows_cut_at_the_edge_fails_lvs(tall, net):
+    ly, built, ref = tall
+    metal, (x0, y0, _, y1) = built.joints[net]
+    assert metal == ("m4" if net < "XB" else "m2")
+    assert not lvs.check(*without(ly, built.cell, metal, (x0 - 30, y0, x0 - 10, y1)), *ref).match
 
 
 @pytest.mark.parametrize("net", ["clk", "addr_in[5]", "wd_in[0]", "rd_out[1]", "bit1_qn", "ctl_wlen"])
@@ -170,17 +206,7 @@ def test_missing_taps_are_found(small, which, tmp_path):
     assert "ACTIVE.LUP.1" in {m.rule for m in markers(*copy, tmp_path)}
 
 
-@pytest.mark.parametrize("name,inputs", logic.REVERSED_INPUTS.items())
-def test_reversed_inputs_are_those_of_the_layout(name, inputs):
-    """These cells are only used from 32 rows on, which takes too long to route for a test."""
-    got = lvs.extract(stdcells.gds(), stdcells.gds().cell(name + SUFFIX["rvt"]), ("VDD", "VSS"))
-    pins = (*inputs, "Y")
-    part = logic.Part("", Netlist("one", pins, [Gate("g", name, {p: p for p in pins}, "")]), {})
-    for devices, matches in ((part.netlist.devices(), False), (part.devices(), True)):
-        assert lvs.compare(got, lvs.reference(name, devices, (*pins, *stdcells.SUPPLIES))).match == matches
-
-
-@pytest.mark.parametrize("rows,cols", [(12, 32), (128, 32), (16, 6)])
+@pytest.mark.parametrize("rows,cols", [(12, 32), (256, 32), (16, 6)])
 def test_impossible_sizes_are_rejected(rows, cols):
     with pytest.raises(ValueError):
         build(rows, cols)

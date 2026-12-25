@@ -3,7 +3,7 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, characterized, config, control, geom, macro, macro_layout, pex, render, tech, views
+from . import array, characterized, config, geom, macro, macro_layout, pex, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .circuits import MUX
@@ -95,9 +95,9 @@ def _build_macro(layout, args) -> macro_layout.MacroLayout | assembly.Assembly:
     else:
         words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
     number, count = split
-    folder = config.BUILD / "openroad" / f"{words}x{bits}"  # of its own, so that several can be built at once
-    timing = control.timing(words // MUX // number)
-    return assembly.build(layout, BITCELLS[args.cell], words, bits, timing, folder, args.lvt, count, number)
+    folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
+    return assembly.build(layout, BITCELLS[args.cell], words, bits, folder=folder, lvt=args.lvt, count=count,
+                          number=number, mask=args.mask)
 
 
 def cmd_macro(args) -> int:
@@ -255,6 +255,8 @@ def main(argv=None) -> int:
             p.add_argument("--rows", type=int, help="with this or --cols, one array of that size")
             p.add_argument("--cols", type=int)
             p.add_argument("--lvt", action="store_true", help="low threshold cells on the critical path")
+            p.add_argument("--mask", type=int, metavar="BITS",
+                           help="with a write mask that has one bit for every BITS bits of data")
         if fn is cmd_path:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):

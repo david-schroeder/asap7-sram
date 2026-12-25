@@ -35,24 +35,27 @@ from ..cells.periphery import BIT
 from ..cells.sense_amp import END_CELL
 from ..circuits import MUX
 from ..geom import dbu
-from ..macro import COLUMN_BLOCKS
+from ..macro import column_blocks
 from ..views import M4_TRACK, M4_WIDE_SPACE, PDN_PITCH, PDN_STRIPE
 
 ROW = 270  # height of a standard cell
 CPP = tech.CPP
 TAP = 2 * CPP  # width of TAPCELL
 STRIP = 20 * CPP  # room beside the taps in the rows next to the column blocks, enough for one flip-flop
+WIDE_STRIP = 28 * CPP  # the same in a bank with a mask bit for every bit, which has the most cells per bit
 MARGIN = 9  # from the outline to the lowest M1, half its spacing rule
 SEAM = 1.5 * tech.FIN_PITCH  # from the wordline drivers to the cells. Half a fin pitch is too close for M1.
 GAP = 150  # least height between the column blocks and the cells, for wires to their control lines
 
 M3_STRAP = 36  # wide, as in the array
+PAST_RAIL = 14  # that a strap on M3 goes on past the middle of the last rail
 M4_STRAP = 120
 M4_STRAPS = {"VSS": 96, "VDD": 624}  # lower edges, repeated with the pitch of a bit
-# M4 tracks within a bit on which the lines of one array cross another. They keep clear of the supplies, of the
-# write lines and of each other's neighbouring tracks
-CROSSING = {"wd_in": 300, "rd_out": 828}
+# M4 tracks within a bit on which the lines of one array cross another. They keep clear of the supplies and of each
+# other's neighbouring tracks. The one for the mask is next to a write line, which only switches after the clock edge
+CROSSING = {"wd_in": 300, "rd_out": 828, "w_mask_in": 540}
 LINES = {"line0": 828, "line1": 540, "line2": 444}  # the same for the lines between banks, where no rd_out crosses
+BANKED = {"w_mask_in": 12}  # and for the mask there, on the track next to line0
 
 Rect = tuple[float, float, float, float]
 
@@ -103,6 +106,7 @@ class Floorplan:
     cell_rows: tuple[CellRow, ...]
     straps: tuple[Strap, ...]
     crossings: tuple[Rect, ...] = ()  # M4 that belongs to another array
+    banked: bool = False
 
     def blocks(self) -> list[Rect]:
         """What the data path covers."""
@@ -136,13 +140,13 @@ class Floorplan:
 
     def crossing(self, signal: str, bit: int) -> Rect:
         """The line on which `signal` of this bit crosses an array."""
-        y = self.origin[1] + BIT * bit + {**CROSSING, **LINES}[signal]
+        y = self.origin[1] + BIT * bit + {**CROSSING, **LINES, **(BANKED if self.banked else {})}[signal]
         return 0, y - M4_TRACK / 4, self.width, y + M4_TRACK / 4
 
 
 def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, bottom_rows: int,
-         seat: Seat | None = None, bank: Bank | None = None) -> Floorplan:
-    """Floorplan with `bottom_rows` cell rows below the wordline drivers."""
+         seat: Seat | None = None, mask: int | None = None, bank: Bank | None = None) -> Floorplan:
+    """Floorplan with `bottom_rows` cell rows below the wordline drivers. `mask` is how many bits share a mask bit."""
     layer = datapath.layout().layer(*tech.LAYERS["boundary"])
     outline = kdb.Region(datapath.begin_shapes_rec(layer)).merged()
     box, nm = outline.bbox(), dbu(1)
@@ -156,30 +160,33 @@ def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, botto
     drivers, below = dy + box.bottom / nm, dy + (outline & beside).bbox().bottom / nm
     first = drivers - SEAM - ROW * bottom_rows
     # wide enough for the power grid of OpenROAD-flow-scripts to find every supply, see views.check
-    strip = CPP * math.ceil(max(TAP + STRIP, PDN_PITCH + PDN_STRIPE - right) / CPP)
+    strip = CPP * math.ceil(max(TAP + (WIDE_STRIP if bank and mask == 1 else STRIP),
+                                PDN_PITCH + PDN_STRIPE - right) / CPP)
     width, height = right + strip, dy + box.top / nm
 
     cell_rows = []
-    for k in range(math.floor((height - first) / ROW)):
+    for k in range(math.floor((height - PAST_RAIL - first) / ROW)):
         y = first + ROW * k
         x0 = 0 if k < bottom_rows else corner if y + ROW + GAP <= below else right
         cell_rows.append(CellRow(x0, width, y, (bottom_rows - k) % 2 == 1))
 
     # The array's lines and one pair of the write driver's go on down to the lowest cell row
-    straps, lowest, highest = [], first - 14, cell_rows[-1].y + ROW + 14
+    straps, lowest, highest = [], first - PAST_RAIL, cell_rows[-1].y + ROW + PAST_RAIL
     for net, x in bitcell.STRAPS.items():
         straps += [Strap(net, x, M3_STRAP, lowest, height, drivers)
                    for x in (dx - bitcell.WIDTH + x, corner - bitcell.ROW_END - x)]
     x, y0, y1 = corner, dy - END_CELL, dy + bitcell.HEIGHT * cols + END_CELL
-    for name in COLUMN_BLOCKS:
+    blocks = column_blocks(mask is not None)
+    for name in blocks:
         for net, xs in getattr(load_block(name), "M3", {}).items():
             for i, a in enumerate(xs if net in M4_STRAPS else ()):
-                extended = name == COLUMN_BLOCKS[-1] and i == 0
+                extended = name == blocks[-1] and i == 0
                 straps.append(Strap(net, x + a, 18, lowest if extended else y0, y1, y0))
         x += load_block(name).DEPTH
     for net, a in (("VDD", 90), ("VSS", 36)):
         straps.append(Strap(net, width - a, M3_STRAP, lowest, highest, highest))
     plan = Floorplan(rows, cols, width, height, (dx, dy), corner, right, below, drivers, tuple(cell_rows),
-                     tuple(straps))
-    crossing = bank.passing() if bank else CROSSING if seat is Seat.CROSSED else ()
-    return replace(plan, crossings=tuple(plan.crossing(s, i) for i in range(cols // MUX) for s in crossing))
+                     tuple(straps), banked=bool(bank))
+    signals = bank.passing() if bank else CROSSING if seat is Seat.CROSSED else ()
+    return replace(plan, crossings=tuple(plan.crossing(s, i) for i in range(cols // MUX) for s in signals
+                                         if s != "w_mask_in" or mask == 1))

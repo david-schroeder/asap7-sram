@@ -2,7 +2,7 @@
 
 Additions to those: clk has an internal_power for each kind of cycle if their energies are known, and limits for
 the time it is high and low."""
-from . import CYCLES, INPUTS, Macro, Table, check
+from . import CYCLES, Macro, Table, check
 
 
 def text(macro: Macro) -> str:
@@ -48,6 +48,8 @@ def text(macro: Macro) -> str:
             extra = [f"bus_type : {m.name}_DATA;",
                      *_group("memory_write()", "address : addr_in;", 'clocked_on : "clk";')]
             conditions = (('when : "(! (we_in) )";',), ('when : "(we_in)";',))
+        elif name == "w_mask_in":
+            extra = [f"bus_type : {m.name}_MASK;"]
         return _group(group, *extra, "direction : input;", f"capacitance : {_num(p.of('input_cap', name))};",
                       *constraints(name),
                       *(line for when in conditions
@@ -71,12 +73,13 @@ def text(macro: Macro) -> str:
     cell = _group(f"cell({m.name})", f"area : {m.width * m.height / 1e6:.3f};", "interface_timing : true;",
                   *_group("memory()", "type : ram;", f"address_width : {m.address_bits};",
                           f"word_width : {m.bits};"),
-                  *clk, *out, *(line for name in INPUTS for line in data_input(name)),
+                  *clk, *out, *(line for name in m.data_inputs for line in data_input(name)),
                   f"cell_leakage_power : {_num(p.leakage)};")
 
     comment = "NOT A REAL MACRO, made up: " + m.made_up if m.made_up else m.note or "SRAM"
     library = _group(
-        f"library({m.name if m.made_up else f'{m.name}_{m.corner}'})", "technology (cmos);", "delay_model : table_lookup;", "revision : 1.0;",
+        f"library({m.name if m.made_up else f'{m.name}_{m.corner}'})", "technology (cmos);",
+        "delay_model : table_lookup;", "revision : 1.0;",
         f'comment : "{comment}";', 'time_unit : "1ns";', 'voltage_unit : "1V";', 'current_unit : "1uA";',
         'leakage_power_unit : "1uW";', "nom_process : 1;", f"nom_temperature : {m.temperature:.3f};",
         f"nom_voltage : {_num(m.voltage)};", "capacitive_load_unit (1,pf);", 'pulling_resistance_unit : "1kohm";',
@@ -97,7 +100,8 @@ def text(macro: Macro) -> str:
         *template("power_lut_template", "energy_template_clkslew", ("input_transition_time", slews)),
         *template("power_lut_template", "energy_template_sigslew", ("input_transition_time", slews)),
         "library_features(report_delay_calculation);",
-        *bus_type("DATA", m.bits), *bus_type("ADDRESS", m.address_bits), *cell)
+        *bus_type("DATA", m.bits), *bus_type("ADDRESS", m.address_bits),
+        *(bus_type("MASK", m.signals["w_mask_in"][0]) if m.mask else ()), *cell)
     return "\n".join(["/*", *(f" * {line}" for line in m.header()), " */", *library, ""])
 
 
