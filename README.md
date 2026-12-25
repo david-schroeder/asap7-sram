@@ -44,7 +44,7 @@ asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
                                     # OpenROAD); --lvt for a faster one with more leakage, --words 1024 for banks
-asram characterize   # simulate the macro's timing and power again, about two hours, needs 1.5 GB
+asram characterize --words 256 --bits 57   # simulate a macro's timing and power, about two hours for this one, needs 2 GB
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram extract datapath   # wire and contact resistance and capacitance of a layout
@@ -57,11 +57,10 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 
 ## Timing and power
 
-`asram macro` takes them from `src/asap7_sram/characterized/`. That file belongs to one layout, one set of models and
-one version of the simulation code. If any of them changes, `asram macro` says so and writes views with made-up
-numbers, whose names start with `MADE_UP_`, until `asram characterize` has run again. That can be interrupted: every
-finished simulation is kept in `build/characterize/`. Only macros of one array can be characterized so far, so the
-numbers for larger ones are made up.
+`asram macro` takes them from `src/asap7_sram/characterized/`, which has a file for each macro. That file belongs to one
+layout, one set of models and one version of the simulation code. If any of them changes, or if there is no file,
+`asram macro` says so and writes views with made-up numbers, whose names start with `MADE_UP_`, until `asram characterize`
+has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them.
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|

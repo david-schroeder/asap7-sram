@@ -159,7 +159,7 @@ def probes(rows: int, bits: tuple[int, ...]) -> list[str]:
 def judge(w: Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...], memory: dict[int, int],
            vdd: float, stop: float, first: float = START) -> Result:
     """What happened in a simulation up to `stop`. `memory` is what the real rows held at the start; it is
-    changed to what they should hold at the end."""
+    changed to what they should hold at the end. Wordlines without real cells can be missing in `w`."""
     real, near, far = (0, rows - 1), bits[0], bits[-1]
     mask, nodes = sum(1 << b for b in bits), list(w.v)
     spans = {}
@@ -182,7 +182,7 @@ def judge(w: Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...
     kept = all((w.at(f"q{r}_{b}_{c}", stop) - w.at(f"qb{r}_{b}_{c}", stop))
                * (1 if memory[MUX * r + c] >> b & 1 else -1) > 0.9 * vdd
                for r in real for b in bits for c in range(MUX))
-    glitch = max([0.0, *(max(w.v[f"wl{r}_0"]) for r in range(rows) if r not in real)])
+    glitch = max([0.0, *(max(w.v[n]) for n in (f"wl{r}_0" for r in range(rows) if r not in real) if n in w.v)])
     writes = [op for op in accesses if op.we]
     for line, which, values in (("WL", accesses, real), ("YB", accesses, range(MUX)), ("WY", writes, range(MUX))):
         for (a, b), op in zip(spans[line], which):  # while the addressed one is on

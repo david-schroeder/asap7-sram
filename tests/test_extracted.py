@@ -118,6 +118,26 @@ class TestAccess:
             assert a.delay == pytest.approx(b.delay, rel=TOLERANCE)
             assert a.split == pytest.approx(b.split, rel=2 * TOLERANCE)
 
+    def test_one_bit_is_as_fast_as_all(self, macro):
+        """If the transistors that are left out stay as loads."""
+        few = extracted.few(macro[2], (0,))
+        real = [d for d in few.network.devices if not {d.d, d.s} <= extracted.IDEAL]
+        bare = replace(few, network=replace(few.network, devices=real))
+        assert len(real) < len(few.network.devices) < len(macro[2].network.devices)
+
+        def edges(m: extracted.Model) -> list[float]:
+            """When the first output rises and falls. The first cycle does not count."""
+            r, w = extracted.measure(m, OPS, cycle=CYCLE, memory=dict(MEMORY))
+            first = extracted.first_edge() + CYCLE
+            return [t - first for rising in (True, False)
+                    for t in w.crossings("rd0", 0.35, rising, first, first + 2 * CYCLE)]
+
+        with ThreadPoolExecutor(3) as pool:
+            whole, right, wrong = pool.map(edges, (macro[2], few, bare))
+        assert len(whole) == 2
+        assert right == pytest.approx(whole, abs=0.5)
+        assert wrong != pytest.approx(whole, abs=1.5)  # of 280 ps; there is only one other bit
+
     def test_a_cut_wire_is_noticed(self, macro, result):
         ly, built, _ = macro
 

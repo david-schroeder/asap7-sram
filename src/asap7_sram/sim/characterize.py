@@ -3,17 +3,26 @@ what they give; see characterized/ for the margins and for the file that keeps t
 
 Corners are those of the ASAP7 standard cell libraries that OpenROAD-flow-scripts uses: SS at 0.63 V and 100 C, TT
 at 0.7 V and 25 C, FF at 0.77 V and 0 C. The axes of the tables are theirs too: slews from 5 to 320 ps, and the loads
-of an INVx3, which drives the outputs. As in those libraries, wires have their nominal values at all three corners.
+of an INVx3, which drives the outputs. As in those libraries, wires have their nominal values at all corners.
 
-Clock to output. Every slew of clk is simulated with one load, and every load with one slew. Only the first gate sees
-the slew and only the last one the load, so the rest of the table is the sum of both changes. The corner of the table
-with the slowest slew and the largest load is simulated as well, to be compared. Each value is the worst over all
-bits and over the reads in `_sequence`.
+A simulation of all bits of a large array takes hours, and most of what it does is the same for every bit and in
+every array. So only what differs is simulated:
+  * The control logic, the first and the last row and the columns of one to four bits. All else stays as a load, see
+    extracted.few. In a macro of several arrays this is one of them, with the others as loads, see assembled.py.
+  * `survey` finds the bits that are the slowest, that leave the least split on the sense lines, and that need the
+    longest setup and hold times. It looks at every bit once, at TT. All corners then use these.
+
+Clock to output. One simulation has the reads and writes of `_sequence`. How much later the outputs are with another
+slew of clk or another load comes from shorter ones, with one of the two changed. Only the first gate sees the slew
+and only the last one the load, so the rest of the table is the sum of both changes. The corner of the table with the
+slowest slew and the largest load is simulated as well, to be compared. Each value is the worst over all bits and over
+the reads in `_sequence`.
 
 Setup and hold are searched for at every pair of CONSTRAINT_SLEWS, see constraints.py. Here the two slews do not
-simply add up: a sum is wrong by up to 12 ps.
+simply add up: a sum is wrong by up to 12 ps. With several arrays, the one that gets clk first or the one that gets it
+last is the worst one, depending on whether clk or the input is faster on the way there. One pair of slews tells which.
 
-The shortest cycle is searched for with the whole macro: a run has to read and write everything right, with the delay
+The shortest cycle is searched for with whole accesses: a run has to read and write everything right, with the delay
 and the split on the sense lines that long cycles give, see `_as_good`. How long clk is high moves the end of an access
 a little, so every cycle has to work with clk high for a short time only and with clk low for a short time only. That
 time is PULSE of the access time, and the limit for both. Shorter ones are not tried; 50 ps are too short at SS.
@@ -21,15 +30,24 @@ time is PULSE of the access time, and the limit for both. Shorter ones are not t
 Energy is what the supply delivers in a cycle, without leakage, and without the energy that charges the load on the
 outputs, which power analysis counts for the net. Each change of an input is measured on its own, in cycles without an
 access, and taken out of the energy of reads and writes. Those are averages over random data and addresses, so half
-of the outputs switch. Leakage is the current between two cycles, with the cells added that the simulation leaves out.
+of the outputs switch. Two simulations, with two and with four bits, give what an array with all its bits takes, because
+energy grows by the same amount with every bit. The arrays of a macro add up. With banks, those that are not addressed
+take what they need for clk, and an access goes to each bank equally often. That the outputs can change once more when
+the next access goes to another bank is not counted. In two banks of 16 x 8 cells it adds up to 5 % to a read.
+
+The capacitance of a pin is that of its wires with all arrays as loads, and for each array what it adds when its first
+gates switch. Leakage is the current of a whole array that has had no access, because after one it takes some ns until
+the current is down to that. The cells that the simulation leaves out are added.
 """
 import random
+from collections import defaultdict
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from ..circuits import MUX
 from . import constraints, cycles, extracted, ngspice
+from .assembled import Block
 from .cycles import Op, Result
 from .extracted import Model
 
@@ -42,73 +60,91 @@ class Corner:
 
 
 CORNERS = (Corner("SS", 0.63, 100.0), Corner("TT", 0.7, 25.0), Corner("FF", 0.77, 0.0))
+TYPICAL = CORNERS[1]
 SLEWS = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0)  # ps, 10 to 90 %
 LOADS = (1.44, 2.88, 5.76, 11.52, 23.04, 46.08, 92.16)  # fF
 CONSTRAINT_SLEWS = (5.0, 80.0, 320.0)  # ps. At 20 ps, interpolation is within 1.6 ps or on the safe side
+AT = 80.0, 80.0  # ps, the pair of them that tells which array is the worst one
+NEAR = 2.9  # ps, how far a good guess for a setup or hold time may be off. Then two simulations are enough
+INPUTS = ("we_in", "ce_in", "addr_in", "wd_in")
+CYCLES = ("read", "write", "idle")
+EDGES = {"rise": True, "fall": False}
 SLEW, LOAD = 20.0, 5.76  # where only the other one varies, and for everything that is not a table
 SPARE = 10.0  # ps more than the setup time that was found, while the hold time is searched. The views promise more
 PULSE = 0.25  # part of the time from clock to output that clk is high or low at least
 LONG = 1000.0  # ps, a cycle that is long enough at any corner
+PERIOD = 1.45, 1.40  # the shortest cycle over the time from clock to output is mostly between. The search starts there
 _KINDS = ("read", "write", "read", "read", "write", "write", "read", "write", "write", "read", "read", "read", "write",
           "write")  # of cycles for the energy; every order of two is there three times or more
 
 
-def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dict:
+@dataclass(frozen=True)
+class Worst:
+    """What `survey` finds."""
+    block: int  # with the slowest outputs, and
+    bits: tuple[int, ...]  # its slowest ones when they rise and when they fall
+    split: int  # the bit in there with the smallest split on the sense lines
+    data: tuple[dict[str, tuple[int, ...]], ...]  # for each block, bits whose wd_in has the longest "setup" and "hold"
+
+
+Start = Callable[..., Future]  # start(name, function, *arguments) starts a job, and `urgent=True` puts it first
+
+
+def survey(blocks: list[Block], start: Start) -> Worst:
+    # three cycles are enough to compare bits
+    runs = {(i, b): start(f"block {i}, bit {b}", _delay, extracted.few(block.far, (b,)), TYPICAL, SLEW, LOAD, LONG, 3)
+            for i, block in enumerate(blocks) for b in block.far.bits}
+    setup = [_search(start, block.near, TYPICAL, "wd_in", LONG, *AT, apart=True) for block in blocks]
+    hold = [_search(start, block.far, TYPICAL, "wd_in", LONG, *AT, setup=dict.fromkeys(block.far.pins()["wd_in"], max(
+        f.result().values()) + SPARE), apart=True) for block, f in zip(blocks, setup)]
+
+    def longest(m: Model, times: dict[str, float]) -> tuple[int, ...]:  # some, because the search has steps
+        return tuple(sorted(m.bits, key=lambda b: times[m.nodes[f"wd{b}"]])[-3:])
+
+    data = tuple({"setup": longest(block.near, s.result()), "hold": longest(block.far, h.result())}
+                 for block, s, h in zip(blocks, setup, hold))
+    found = {k: f.result() for k, f in runs.items()}
+    worst = max(found, key=lambda k: _slowest(found[k]))[0]
+    own = {b: r for (i, b), r in found.items() if i == worst}
+    bits = {max(own, key=lambda b: own[b][edge]["delay"]) for edge in EDGES}
+    return Worst(worst, tuple(sorted(bits)), min(own, key=lambda b: own[b]["split"]), data)
+
+
+def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, start: Start) -> dict:
     """Everything about one corner, in ps, fF, fJ and uW. `high` is the same macro with the slowest wires of
-    pex.process. `job(name, function, *arguments)` starts one simulation, or a search of several, and `urgent=True`
-    puts it first."""
-    usual = (LOAD,) * m.bits
-    delay = _worst(job("first access", _delay, m, c, SLEW, usual, LONG, urgent=True).result())
-    cycle, tight, pulse = 2 * delay, 1.6 * delay, PULSE * delay
-    by_slew = {s: job(f"clk slew {s}", _delay, m, c, s, usual, cycle) for s in SLEWS}
-    by_load = [job(f"loads {loads}", _delay, m, c, SLEW, loads, cycle) for loads in _loads(m.bits)]
-    last = job("slowest slew and largest load", _delay, m, c, SLEWS[-1], (LOADS[-1],) * m.bits, cycle)
-    slow = job("slow wires", _delay, high, c, SLEW, usual, cycle)
-    energy = job("energy", _energy, m, c, 3 * delay)
-    searched, at = {}, (CONSTRAINT_SLEWS[1],) * 2
-
-    def search(kind: str, which: str, wires: Model, long: float, *pairs: tuple[float, float]) -> None:
-        for names in constraints.GROUPS:
-            for a, b in pairs:
-                setup = None
-                if kind == "hold":
-                    setup = {n: x + SPARE for n, x in searched[which, "setup", names, a, b].result().items()}
-                searched[which, kind, names, a, b] = job(
-                    f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names,
-                    setup, c.process, c.voltage, c.temperature, a, b, long + (3 if setup else 1.6) * max(a, b))
-
-    pairs = [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS]
-    search("setup", "nominal", m, tight, *pairs)
-    period = _period(m, c, cycle, delay, pulse, job)
-    longer = tight * _worst(slow.result()) / delay  # accesses take longer with slow wires
-    search("setup", "high", high, longer, at)
-    search("hold", "nominal", m, tight, *pairs)
-    search("hold", "high", high, longer, at)
-    slews = {s: f.result() for s, f in by_slew.items()}
-    table, out_slew = _tables(slews, list(zip(_loads(m.bits), (f.result() for f in by_load))))
-
-    def constraint(kind: str) -> dict[str, list[list[float]]]:
-        return {n: [[searched["nominal", kind, names, a, b].result()[n] for b in CONSTRAINT_SLEWS]
-                    for a in CONSTRAINT_SLEWS] for names in constraints.GROUPS for n in names}
-
-    out = {"clk_to_out": table, "out_slew": out_slew, "setup": constraint("setup"), "hold": constraint("hold"),
-           "min_period": period, "min_high": pulse, "min_low": pulse, **energy.result(),
-           "checks": {  # what the tables say, and a direct simulation or one with slow wires
-               "slowest slew and largest load": [table[-1][-1], _worst(last.result())],
-               "slow wires": [_worst(slews[SLEW]), _worst(slow.result())],
-               **{f"{kind} of {n}, slow wires": [searched["nominal", kind, names, *at].result()[n],
-                                                 searched["high", kind, names, *at].result()[n]]
-                  for kind in ("setup", "hold") for names in constraints.GROUPS for n in names}}}
-    return out
+    pex.process."""
+    m, slow = (extracted.few(x[worst.block].far, worst.bits) for x in (blocks, high))
+    first, wires = (start(name, _delay, x, c, SLEW, LOAD, LONG, urgent=True)
+                    for name, x in (("first access", m), ("slow wires", slow)))
+    delay, longer = (_slowest(f.result()) for f in (first, wires))
+    pulse = PULSE * delay
+    with ThreadPoolExecutor() as pool:
+        table = pool.submit(_table, m, c, first.result(), start)
+        both = extracted.few(blocks[worst.block].far, tuple(sorted({*worst.bits, worst.split})))
+        period = pool.submit(_period, both, c, delay, pulse, start)
+        limits = {n: pool.submit(_constraint, blocks, high, worst, c, n, delay, longer, start)
+                  for n in (*INPUTS, *((constraints.PICKED,) if m.picked else ()))}
+        energy = pool.submit(_energy, blocks, c, 3 * delay, start)
+        clk_to_out, out_slew, checked = table.result()
+        limits = {n: f.result() for n, f in limits.items()}
+        if m.picked:
+            limits["addr_in"] = _larger(limits["addr_in"], limits.pop(constraints.PICKED))
+        return {"clk_to_out": clk_to_out, "out_slew": out_slew,
+                **{kind: {n: limits[n][kind] for n in INPUTS} for kind in ("setup", "hold")},
+                "min_period": period.result(), "min_high": pulse, "min_low": pulse, **energy.result(),
+                "checks": {  # what the tables say, and a direct simulation or one with slow wires
+                    "slowest slew and largest load": [clk_to_out[-1][-1], checked], "slow wires": [delay, longer],
+                    **{f"{kind} of {n}, slow wires": limits[n][f"slow {kind}"] for kind in ("setup", "hold")
+                       for n in INPUTS}}}
 
 
-# --- one simulation each ---------------------------------------------------------------------------------
+# --- clock to output ------------------------------------------------------------------------------------------
 
 def _sequence(m: Model) -> tuple[list[Op], dict[int, int]]:
     """Reads at both ends of the bitlines, also right after a write of the opposite in the same columns. The last row
     has the data that the offset of every amplifier works against. Every bit rises and falls."""
-    far, near, full = 0, m.words - 1, (1 << m.bits) - 1
-    odd = sum(1 << b for b in range(1, m.bits, 2))
+    far, near, full = 0, m.words - 1, m.mask
+    odd = sum(1 << b for b in m.bits if b % 2)
     return ([Op(far), Op(near), Op(far, full, we=True), Op(near), Op(far), Op(far, 0, we=True), Op(near), Op(far)],
             {far: odd, near: full ^ odd})
 
@@ -121,52 +157,53 @@ def _settings(c: Corner) -> dict:
     return {"corner": c.process, "vdd": c.voltage, "temperature": c.temperature}
 
 
-def _delay(m: Model, c: Corner, clk_slew: float, loads: tuple[float, ...], cycle: float) -> dict[str, dict[str, list]]:
-    """{edge: {"delay": [...], "slew": [...]}} in ps, the largest per bit. The first cycle does not count, because
-    the outputs start in an unknown state."""
+def _delay(m: Model, c: Corner, clk_slew: float, load: float, cycle: float, count: int | None = None) -> dict:
+    """{edge: {"delay": ps, "slew": ps}}, the largest of all bits, for the first `count` cycles of `_sequence` or all of
+    them, and the smallest "split" in mV. The first cycle does not count, because the outputs start in an unknown
+    state."""
     ops, memory = _sequence(m)
+    ops = ops[:count]
     cycle += 2 * clk_slew
-    result, w = extracted.measure(m, ops, cycle=cycle, memory=memory, clk_slew=clk_slew, loads=loads,
+    result, w = extracted.measure(m, ops, cycle=cycle, memory=memory, clk_slew=clk_slew, loads=(load,) * len(m.bits),
                                   setup=100 + 0.5 * clk_slew, hold=100 + 0.5 * clk_slew, **_settings(c))
     if not _right(result):
-        raise RuntimeError(f"wrong data at {c}, slew {clk_slew} ps, loads {loads} fF: {result}")
-    out = {edge: {"delay": [0.0] * m.bits, "slew": [0.0] * m.bits} for edge in ("rise", "fall")}
+        raise RuntimeError(f"wrong data at {c}, slew {clk_slew} ps, load {load} fF: {result}")
+    out = {edge: {"delay": 0.0, "slew": 0.0} for edge in EDGES}
     for i in range(1, len(ops)):
         edge_time = extracted.first_edge(clk_slew) + i * cycle
         span = edge_time + cycles.KEPT, edge_time + cycle + cycles.KEPT
-        for b in range(m.bits):
-            for edge, rising in (("rise", True), ("fall", False)):
+        for b in m.bits:
+            for edge, rising in EDGES.items():
                 at = [w.crossings(f"rd{b}", part * c.voltage, rising, *span) for part in (0.5, 0.1, 0.9)]
                 if at[0]:
-                    best = out[edge]
-                    best["delay"][b] = max(best["delay"][b], at[0][-1] - edge_time)
-                    best["slew"][b] = max(best["slew"][b], abs(at[2][-1] - at[1][-1]))
-    return out
+                    out[edge]["delay"] = max(out[edge]["delay"], at[0][-1] - edge_time)
+                    out[edge]["slew"] = max(out[edge]["slew"], abs(at[2][-1] - at[1][-1]))
+    return out | {"split": min(x.split for x in result.cycles[1:] if x.split is not None)}
 
 
-def _loads(bits: int) -> list[tuple[float, ...]]:
-    """Loads for each run, one per bit, so that every one of LOADS is used."""
-    runs = -(-len(LOADS) // bits)
-    return [tuple(LOADS[(b + k * bits) % len(LOADS)] for b in range(bits)) for k in range(runs)]
+def _slowest(run: dict) -> float:
+    return max(run[edge]["delay"] for edge in EDGES)
 
 
-def _worst(run: dict[str, dict[str, list]]) -> float:
-    return max(max(values["delay"]) for values in run.values())
+def _table(m: Model, c: Corner, first: dict, start: Start) -> tuple[list[list[float]], list[float], float]:
+    """(clock to output [slew of clk][load], output slew [load], clock to output for the last of both), all in ps. The
+    last one is simulated, the rest is `first` and what a slew and a load change."""
+    cycle, count = 2 * _slowest(first), 3  # reads that let every output rise and fall
+    runs = {(s, fF): start(f"clk slew {s}, load {fF}", _delay, m, c, s, fF, cycle, count)
+            for s in SLEWS for fF in LOADS if s == SLEW or fF == LOAD}
+    last = start("slowest slew and largest load", _delay, m, c, SLEWS[-1], LOADS[-1], cycle)
+    runs = {k: f.result() for k, f in runs.items()}
+
+    def change(edge: str, what: str, s: float, fF: float) -> float:
+        return runs[s, fF][edge][what] - runs[SLEW, LOAD][edge][what]
+
+    delay = [[max(first[e]["delay"] + change(e, "delay", s, LOAD) + change(e, "delay", SLEW, fF) for e in EDGES)
+              for fF in LOADS] for s in SLEWS]
+    slew = [max(first[e]["slew"] + change(e, "slew", SLEW, fF) for e in EDGES) for fF in LOADS]
+    return delay, slew, _slowest(last.result())
 
 
-def _tables(by_slew: dict[float, dict], by_load: list[tuple]) -> tuple[list[list[float]], list[float]]:
-    """(clock to output [slew of clk][load], output slew [load]) in ps."""
-    more = {edge: {} for edge in ("rise", "fall")}  # delay of a load, compared with LOAD on the same bit
-    slews: dict[float, float] = {}
-    for loads, run in by_load:
-        for b, fF in enumerate(loads):
-            for edge in more:
-                change = run[edge]["delay"][b] - by_slew[SLEW][edge]["delay"][b]
-                more[edge][fF] = max(more[edge].get(fF, float("-inf")), change)
-                slews[fF] = max(slews.get(fF, 0.0), run[edge]["slew"][b])
-    return ([[max(max(by_slew[s][edge]["delay"]) + more[edge][fF] for edge in more) for fF in LOADS] for s in SLEWS],
-            [slews[fF] for fF in LOADS])
-
+# --- shortest cycle -------------------------------------------------------------------------------------------
 
 def _access(m: Model, c: Corner, cycle: float, high: float) -> dict:
     """What `_as_good` compares, for a run with clk high for the part `high` of each cycle."""
@@ -186,66 +223,188 @@ def _as_good(r: dict, relaxed: dict) -> bool:
             and all(a >= b - 3 for a, b in zip(r["margins"], relaxed["margins"])))
 
 
-def _period(m: Model, c: Corner, relaxed: float, delay: float, pulse: float, job: Callable[..., Future]) -> float:
+def _period(m: Model, c: Corner, delay: float, pulse: float, start: Start) -> float:
     """The shortest cycle in ps, up to 4 ps too long, if clk is high or low for `pulse` ps or more."""
     def run(cycle: float) -> list[Future]:
-        return [job(f"cycle {cycle:.1f} ps, clk {level} for {pulse:.1f} ps", _access, m, c, cycle, high, urgent=True)
+        return [start(f"cycle {cycle:.1f} ps, clk {level} for {pulse:.1f} ps", _access, m, c, cycle, high, urgent=True)
                 for level, high in (("high", pulse / cycle), ("low", 1 - pulse / cycle))]
 
-    good, bad, reference = relaxed, delay, [f.result() for f in run(relaxed)]
+    good, bad = 2 * delay, delay
+    reference = [f.result() for f in run(good)]
     if not all(r["right"] for r in reference):
         raise RuntimeError(f"wrong data at {c} if clk is high or low for {pulse:.0f} ps")
+    tried = [x * delay for x in PERIOD]
     while good - bad > 4:
-        tried = [good - (good - bad) * k / 3 for k in (1, 2)]
         runs = [run(x) for x in tried]
         works = [*(all(_as_good(f.result(), r) for f, r in zip(pair, reference)) for pair in runs), False]
         fails = works.index(False)
         xs = [good, *tried, bad]
         good, bad = xs[fails], xs[fails + 1]
+        tried = [good - (good - bad) * k / 3 for k in (1, 2)]
     return good
 
 
-# --- energy, capacitance, leakage ------------------------------------------------------------------------
+# --- setup and hold ---------------------------------------------------------------------------------------------
 
-def _energy(m: Model, c: Corner, cycle: float) -> dict:
-    """{"cycle_energy": fJ per kind of cycle, "input_energy": fJ per change, "caps": fF, "leakage": uW}"""
-    far, near, full = 0, m.words - 1, (1 << m.bits) - 1
-    data, address = full // 3, (m.words - 1).bit_length()  # every other bit is 1
+def _search(start: Start, m: Model, c: Corner, name: str, cycle: float, clk_slew: float, slew: float,
+            setup: dict[str, float] | None = None, about: str = "", apart: bool = False,
+            guess: tuple[float, float] | None = None) -> Future:
+    return start(f"{'hold' if setup else 'setup'} of {name} at {clk_slew} and {slew} ps{about}", constraints.search, m,
+                 name, setup, c.process, c.voltage, c.temperature, clk_slew, slew,
+                 cycle + (3 if setup else 1.6) * max(clk_slew, slew), apart, guess)
+
+
+def _constraint(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, name: str, delay: float,
+                longer: float, start: Start) -> dict:
+    """{"setup": [slew of clk][slew of the input], "hold": the same, "slow setup": [ps, ps with the slowest wires] at
+    AT, "slow hold": the same}"""
+    register = name in ("we_in", "wd_in")  # these need no whole access
+    low, middle, high_slew = CONSTRAINT_SLEWS
+    out, found_setup = {}, {}
+
+    def place(group: list[Block], i: int, k: int, kind: str) -> Model:
+        m = group[i].places[k]
+        return replace(m, bits=tuple(b for b in worst.data[i][kind] if b in m.bits)) if name == "wd_in" else m
+
+    for kind in ("setup", "hold"):
+        def search(m: Model, pair: tuple[float, float], access: float, guess=None, about: str = "") -> Future:
+            # a hold time is the one that is needed together with the setup time in the views
+            setup = {name: found_setup[pair] + SPARE} if kind == "hold" else None
+            return _search(start, m, c, name, access * (1 if register else 1.6), *pair, setup, about, guess=guess)
+
+        places = [(i, k) for i, block in enumerate(blocks) for k in range(len(block.places))]
+        first = {}
+        for p in places:
+            guess = (first[places[0]], NEAR) if first else None
+            first[p] = search(place(blocks, *p, kind), AT, delay, guess, f", array {p}").result()[name]
+        at = max(first, key=first.get)
+        found = {AT: first[at]}
+        slow = search(place(high, *at, kind), AT, longer, (found[AT] + NEAR, NEAR), ", slow wires")
+        # one slew that is not that of AT, then two, where both changes about add up
+        runs = {(a, b): search(place(blocks, *at, kind), (a, b), delay, (found[AT], 25.0 if low in (a, b) else 50.0))
+                for a, b in ((low, middle), (high_slew, middle), (middle, low), (middle, high_slew))}
+        found |= {pair: f.result()[name] for pair, f in runs.items()}
+        runs = {(a, b): search(place(blocks, *at, kind), (a, b), delay,
+                               (found[a, middle] + found[middle, b] - found[AT], NEAR))
+                for a in (low, high_slew) for b in (low, high_slew)}
+        found |= {pair: f.result()[name] for pair, f in runs.items()}
+        out[kind] = [[found[a, b] for b in CONSTRAINT_SLEWS] for a in CONSTRAINT_SLEWS]
+        out[f"slow {kind}"] = [first[at], slow.result()[name]]
+        found_setup = found
+    return out
+
+
+def _larger(a, b):
+    """The larger of any two numbers in the same place."""
+    if isinstance(a, dict):
+        return {k: _larger(x, b[k]) for k, x in a.items()}
+    return [_larger(x, y) for x, y in zip(a, b)] if isinstance(a, list) else max(a, b)
+
+
+# --- energy, capacitance, leakage -------------------------------------------------------------------------------
+
+def _energy(blocks: list[Block], c: Corner, cycle: float, start: Start) -> dict:
+    """{"cycle_energy": fJ per kind of cycle, "input_energy": fJ per change, "caps": fF, "leakage": uW} of the macro"""
+    runs, leakage = {}, []
+    for i, block in enumerate(blocks):
+        m = block.near
+        chosen = _alike(m)
+        for n in {2, 4} if len(chosen) == 4 else {1, len(chosen)}:
+            part = extracted.few(m, chosen[:n], inputs=True)
+            runs[i, n] = start(f"energy of array {i} with {n} bits", _charges, part, c, cycle)
+        leakage.append(start(f"leakage of array {i}", _leakage, m, c))
+    cycle_energy, input_energy = dict.fromkeys(CYCLES, 0.0), dict.fromkeys(INPUTS, 0.0)
+    abreast = sum(block.count * block.share for block in blocks)  # arrays that share the bits of a word
+    wires, gates, data = {}, defaultdict(float), 0.0
+    for i, block in enumerate(blocks):
+        found = {n: f.result() for (j, n), f in runs.items() if j == i}
+        few, more = min(found), max(found)
+        bits = sum(n.startswith("SAE_") for n in block.near.nodes)  # with a spare one, which takes as much
+        r = {k: x + (found[more][k] - x) * (bits - few) / max(more - few, 1) for k, x in found[few].items()}
+        for kind in CYCLES:
+            other = r["idle"] if kind == "idle" else r.get("other", 0.0)
+            fJ = block.share * r[kind] + (1 - block.share) * other
+            cycle_energy[kind] += block.count * (fJ - c.voltage * r["quiet"] * cycle)
+        # An input bit goes to one array of every bank, and what is simulated of it does not depend on the other bits
+        input_energy["wd_in"] += block.count / abreast * found[few]["energy of wd_in"]
+        for name in ("we_in", "addr_in"):
+            input_energy[name] += block.count * r[f"energy of {name}"]
+        input_energy["ce_in"] += block.count * (block.share * r["energy of ce_in"]
+                                                + (1 - block.share) * r.get("energy of ce_in, other", 0.0))
+        for key in (k for k in r if isinstance(k, tuple)):
+            kind, name, pin = key
+            if name == "wd_in":
+                if kind == "wires":
+                    fF = found[few][key] + found[few]["gates", name, pin] / block.share
+                    data = max(data, fF)
+            elif kind == "wires":
+                wires[name, pin] = r[key]  # the same in every model of the macro
+            else:
+                gates[name, pin] += block.count * r[key]
+    caps = {n: max(fF + gates[k] for k, fF in wires.items() if k[0] == n) for n in ("clk", "we_in", "ce_in", "addr_in")}
+    return {"cycle_energy": cycle_energy, "input_energy": input_energy, "caps": caps | {"wd_in": data},
+            "leakage": sum(block.count * f.result() for block, f in zip(blocks, leakage))}
+
+
+def _alike(m: Model) -> tuple[int, ...]:
+    """Up to four bits, first the one with the most capacitance on wd_in. The third is like the first and the fourth
+    like the second: the offsets of their amplifiers work against the same data."""
+    wire = {b: 0.0 for b in m.bits}
+    bit = {m.nodes[f"wd{b}"]: b for b in m.bits}
+    for n, near in m.network.c.items():
+        if (net := m.of.get(n)) in bit:
+            wire[bit[net]] += sum(fF for other, fF in near.items() if m.of.get(other) != net)
+    order = sorted(m.bits, key=wire.get, reverse=True)
+    out = order[:1]
+    for odd in (1, 0, 1):
+        out += [b for b in order if b not in out and (b - out[0]) % 2 == odd][:1]
+    return tuple(out)
+
+
+def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
+    """fJ per kind of cycle with leakage, also of an "other" bank than the one that is addressed, "energy of" each input
+    in fJ per change, the "quiet" current in fC per ps, and the results of `_pins`. Each bit has the same data as the
+    one after the next in `m.bits`."""
+    def word(two: int) -> int:
+        return sum((two >> i % 2 & 1) << b for i, b in enumerate(m.bits))
+
+    far, near, data, pins = 0, m.words - 1, word(1), m.pins()
     setup, ramp = 100.0, extracted.SLEW / extracted.FULL
     # cycles start before the inputs change
     starts = [extracted.first_edge() + i * cycle - setup - ramp for i in range(len(_KINDS) + 1)]
 
     def run(ops: list[Op], memory: dict[int, int]):
         result, w = extracted.measure(m, ops, cycle=cycle, memory=dict(memory), setup=setup, hold=None,
-                                      loads=(LOAD,) * m.bits, **_settings(c))
+                                      loads=(LOAD,) * len(m.bits), **_settings(c))
         if not _right(result):
             raise RuntimeError(f"wrong data at {c}: {result}")
         return w, [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts[:len(ops)]]
 
     # One input at a time, without an access
-    still = Op(far, data, ce=False)
-    ops = [Op(far, data), Op(far, data), still, still, replace(still, addr=near), still,
-           replace(still, data=full ^ data), still, replace(still, we=True), still, still, Op(far, data), Op(far, data)]
+    read, still = Op(far, data), Op(far, data, ce=False)
+    ops = [read, read, still, still, replace(still, addr=near), still,
+           replace(still, data=m.mask ^ data), still, replace(still, we=True), still, still, read, read]
     w, e = run(ops, {far: data, near: data})
     calm = 0.15 * cycle  # before the inputs change, long after clk has fallen
-    leak = _integral(w, "i(vdd)", starts[11] - calm, starts[11]) / calm  # fC per ps
     idle = e[10]
-    toggles = {"addr_in": (4, 5, address), "wd_in": (6, 7, m.bits), "we_in": (8, 9, 1)}
-    inputs = {n: (e[i] + e[j] - 2 * idle) / 2 / pins for n, (i, j, pins) in toggles.items()}
+    toggles = {"addr_in": (4, 5), "wd_in": (6, 7), "we_in": (8, 9)}
+    inputs = {n: (e[i] + e[j] - 2 * idle) / 2 / len(pins[n]) for n, (i, j) in toggles.items()}
     inputs["ce_in"] = (e[2] - idle + e[11] - e[12]) / 2
 
-    def cap(pin: str, *times: float) -> float:
-        return sum(abs(_integral(w, f"i({pin})", t, t + setup)) for t in times) / len(times) / c.voltage
+    quiet = _integral(w, "i(vdd)", starts[11] - calm, starts[11]) / calm
 
-    caps = {n: max(cap(f"{n}[{k}]" if pins > 1 else n, starts[i], starts[j]) for k in range(pins))
-            for n, (i, j, pins) in toggles.items()}
-    caps |= {"ce_in": cap("ce_in", starts[2], starts[11]),
-             "clk": cap("clk", starts[10] + setup, starts[10] + setup + cycle / 2)}
+    other = {}
+    if m.picked:
+        away = replace(m, picked={p: 1 - value for p, value in m.picked.items()})
+        ops = [read, read, read, still, still, read, read]
+        _, w = extracted.measure(away, ops, cycle=cycle, setup=setup, hold=None, **_settings(c))
+        away_e = [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts[:7]]
+        other = {"other": away_e[2], "energy of ce_in, other": (away_e[3] - away_e[4] + away_e[5] - away_e[6]) / 2}
 
     # Reads and writes, with random data and addresses
     rng = random.Random(1)
-    memory = {MUX * r + k: rng.randrange(full + 1) for r in (0, m.rows - 1) for k in range(MUX)}
-    ops = [Op(rng.choice(list(memory)), rng.randrange(full + 1), kind == "write") for kind in _KINDS]
+    memory = {MUX * r + k: word(rng.randrange(4)) for r in (0, m.rows - 1) for k in range(MUX)}
+    ops = [Op(rng.choice(list(memory)), word(rng.randrange(4)), kind == "write") for kind in _KINDS]
     content, shown = dict(memory), []
     for op in ops:
         shown.append(content[op.addr])
@@ -259,9 +418,8 @@ def _energy(m: Model, c: Corner, cycle: float) -> dict:
         found[_KINDS[i]].append(e[i] - rising * LOAD * c.voltage ** 2 - (a.we != b.we) * inputs["we_in"]
                                 - (a.addr ^ b.addr).bit_count() * inputs["addr_in"]
                                 - (a.data ^ b.data).bit_count() * inputs["wd_in"])
-    energy = {kind: sum(v) / len(v) for kind, v in found.items()} | {"idle": idle}
-    return {"cycle_energy": {kind: fJ - c.voltage * leak * cycle for kind, fJ in energy.items()},
-            "input_energy": inputs, "caps": caps, "leakage": _leakage(m, c, leak / 1000)}
+    return ({kind: sum(v) / len(v) for kind, v in found.items()} | other | {"idle": idle, "quiet": quiet}
+            | {f"energy of {n}": fJ for n, fJ in inputs.items()} | _pins(m, c))
 
 
 def _integral(w, name: str, start: float, stop: float) -> float:
@@ -270,9 +428,39 @@ def _integral(w, name: str, start: float, stop: float) -> float:
     return 1000 * sum((v[k] + v[k + 1]) / 2 * (w.t[k + 1] - w.t[k]) for k in range(i, j))
 
 
-def _leakage(m: Model, c: Corner, quiet: float) -> float:
-    """uW, from the current in A that the simulated part of the macro draws while nothing happens. The cells that
-    `m` leaves out are added, and the turned-off pass-gates on the bitlines in their place are taken away."""
+def _pins(m: Model, c: Corner) -> dict[tuple[str, str, str], float]:
+    """{("wires", input, pin): fF with all arrays as nothing but loads, ("gates", input, pin): fF more with this one in
+    full, where the first gates behind a pin switch}. Each input goes up and down once, without an access."""
+    groups = {"clk": ("clk",), **m.pins()}
+    groups["addr_in"] += tuple(m.picked)
+    ramp, apart = extracted.SLEW / extracted.FULL, 200.0  # ps
+    at = {name: 100 + 2 * i * apart for i, name in enumerate(groups)}
+    stop = 100 + 2 * len(groups) * apart
+    sources = [extracted.source(pin, [(0, 0), (at[name], 0), (at[name] + ramp, 1), (at[name] + apart, 1),
+                                      (at[name] + apart + ramp, 0)], c.voltage)
+               for name, pins in groups.items() for pin in pins]
+    pins = [p for group in groups.values() for p in group]
+    parts = [[*extracted.supplies(c.voltage), *extracted.cut(m, [], pins).spice()],
+             extracted.deck(m, c.voltage, {MUX * r + k: 0 for r in (0, m.rows - 1) for k in range(MUX)})]
+    found = []
+    for lines in parts:
+        w = extracted.transient(lines + sources, {p: f"i(v{p})" for p in pins}, stop, c.process, c.temperature)
+        found.append({(name, p): sum(abs(_integral(w, p, at[name] + i * apart, at[name] + (i + 1) * apart))
+                                     for i in (0, 1)) / 2 / c.voltage for name, group in groups.items() for p in group})
+    loads, full = found
+    return {("wires", *k): fF for k, fF in loads.items()} | {("gates", *k): full[k] - fF for k, fF in loads.items()}
+
+
+def _leakage(m: Model, c: Corner) -> float:
+    """uW of an array, from the current that all of it draws before the first access. That has only the cells of two
+    rows. The others are added, and the turned-off pass-gates on the bitlines in their place are taken away."""
+    stop = 200.0  # ps, and the first half is there for the voltages to settle
+    lines = extracted.deck(m, c.voltage, {MUX * r + k: 0 for r in (0, m.rows - 1) for k in range(MUX)})
+    pins = {p: 0 for group in m.pins().values() for p in group} | m.picked | {"clk": 0}
+    lines += [extracted.source(pin, [(0, value), (stop, value)], c.voltage) for pin, value in pins.items()]
+    w = extracted.transient(lines, {"i(vdd)": "i(vdd)"}, stop, c.process, c.temperature)
+    quiet = -_integral(w, "i(vdd)", stop / 2, stop) / (stop / 2) / 1000  # A
+    simulated = 2 * MUX * sum(n.startswith("SAE_") for n in m.nodes)
     supply = [f"vdd vdd 0 {c.voltage}", f"vone one 0 {c.voltage}", *(f".nodeset v({n})={v}" for n, v in (
         ("q", c.voltage), ("qb", 0)))]
     pu, pg, pd = m.fins
@@ -286,5 +474,5 @@ def _leakage(m: Model, c: Corner, quiet: float) -> float:
                            temperature=c.temperature)["op"]
         return -row[1] - row[2]
 
-    fins = sum(d.nfin for d in m.network.devices if d.name.startswith("offBL"))
-    return (quiet + (m.cells - 2 * m.bits * MUX) * current(cell) - fins * current(load)) * c.voltage * 1e6
+    fins = sum(d.nfin for d in m.network.devices if "offBL" in d.name)
+    return (quiet + (m.cells - simulated) * current(cell) - fins * current(load)) * c.voltage * 1e6

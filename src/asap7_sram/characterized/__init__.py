@@ -3,8 +3,8 @@ keeps them, with margins on top.
 
 There is one file for each macro, next to this one. It also has a fingerprint of everything that the results depend
 on, part by part: the shapes of the layout, the transistor cards, the capacitance tables, the offset of the sense
-amplifiers, and the code that extracts and simulates. `views_of` refuses results with another fingerprint. Margins are not part of it, because the
-file has the results without them.
+amplifiers, and the code that extracts and simulates. `views_of` refuses results with another fingerprint. Margins are
+not part of it, because the file has the results without them.
 """
 import ast
 import hashlib
@@ -17,22 +17,25 @@ from pathlib import Path
 
 import klayout.db as kdb
 
-from .. import config, macro_layout, tech, views
+from .. import macro_layout, tech, views
 from ..macro_layout import MacroLayout
+from ..macro_layout.assembly import Assembly
 from ..pex import tables
-from ..sim import characterize, extracted, models
+from ..sim import assembled, characterize, models
 from ..sim.path import OFFSET
 from ..verify import lvs
 from .jobs import Jobs
 
 FOLDER = Path(__file__).parent
-JOBS = 6  # simulations at a time, each with up to 90 MB of memory, and 550 MB for the rest
+JOBS = 3  # simulations at a time, so that the machine stays usable
 
 # --- margins ------------------------------------------------------------------------------------------------
 # Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
 # bits count, and what is searched for errs on the safe side by the step of the search. On top come
 #   * wires. The tables have nominal ones, like the libraries of the standard cells. With the slowest wires of
 #     pex.process an access takes 14 % (SS) to 16 % (FF) longer, and setup and hold grow by up to 6.3 ps.
+#   * the bits that are not simulated. With all 14 bits of an array with 64 rows an access takes 0.8 % longer than
+#     with one of them and the others as loads.
 #   * the interpolation between CONSTRAINT_SLEWS, up to 1.6 ps.
 # That uses up nearly all of the first two and leaves 4 ps of the last. There is no margin for what is not simulated:
 # the drop on the supply wires, and mismatch besides that offset.
@@ -45,7 +48,7 @@ class Stale(Exception):
     """There are no results that belong to this macro."""
 
 
-def views_of(built: MacroLayout, layout: kdb.Layout) -> list[views.Macro]:
+def views_of(built: MacroLayout | Assembly, layout: kdb.Layout) -> list[views.Macro]:
     """A description of the macro at each corner that is complete. Raises Stale without up-to-date results."""
     path = file(built)
     if not path.exists():
@@ -86,20 +89,28 @@ def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro
                         f"transistor models of a predictive PDK, never measured on silicon")
 
 
-def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
+def run(built: MacroLayout | Assembly, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
     """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. Finished
     simulations are kept, see sim/ngspice.py. So a second call after an interruption, or after a change of the code that
     leaves the circuits as they were, takes minutes."""
-    models_ = [extracted.model(built, layout, level=level) for level in ("nominal", "high")]
     prints = fingerprint(built, layout)
+    nominal = assembled.blocks(built, layout)
     jobs = Jobs(JOBS, log)
+
+    def start(rank: int, about: str) -> characterize.Start:
+        return lambda name, function, *arguments, urgent=False: jobs.submit(
+            (rank, not urgent), f"{about}, {name}", function, *arguments)
+
+    with ThreadPoolExecutor(1) as pool:  # both take some minutes for a large macro
+        high = pool.submit(assembled.blocks, built, layout, "high")
+        worst = characterize.survey(nominal, start(0, "survey"))
+    log(f"{worst}")
     path, results, writing = file(built), {}, threading.Lock()
     order = sorted(characterize.CORNERS, key=lambda c: c.process != "TT")
 
     def corner(rank: int) -> None:
         c = order[rank]
-        result = _rounded(characterize.measure(*models_, c, lambda name, *job, urgent=False: jobs.submit(
-            (rank, not urgent), f"{c.process}, {name}", *job)))
+        result = _rounded(characterize.measure(nominal, high.result(), worst, c, start(rank, c.process)))
         with writing:
             results[c.process] = {"conditions": asdict(c), **result}
             path.write_text(_text({"fingerprint": prints, "corners": results}) + "\n")
@@ -111,7 +122,7 @@ def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = pri
     return path
 
 
-def file(built: MacroLayout) -> Path:
+def file(built: MacroLayout | Assembly) -> Path:
     return FOLDER / f"{built.cell.name}.json"
 
 
@@ -132,11 +143,11 @@ def _text(x, indent: int = 0) -> str:
 
 # --- fingerprint --------------------------------------------------------------------------------------------
 
-_CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "sim/characterize.py",
-         "sim/constraints.py", "sim/cycles.py", "sim/extracted.py", "sim/ngspice.py")
+_CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "sim/assembled.py",
+         "sim/characterize.py", "sim/constraints.py", "sim/cycles.py", "sim/extracted.py", "sim/ngspice.py")
 
 
-def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
+def fingerprint(built: MacroLayout | Assembly, layout: kdb.Layout) -> dict[str, str]:
     parts = {"layout": _shapes(layout, built.cell),
              "transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
              "capacitance table": tables.RULES.read_text(), "sense amplifier offset": str(OFFSET)}

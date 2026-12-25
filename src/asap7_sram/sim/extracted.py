@@ -16,8 +16,10 @@ What is not
 The deck starts with ACT low, all bitlines precharged and the cells as given. The runs are judged by the rules of
 cycles.py, so that the two can be compared.
 """
+import re
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, field, replace
 
 import klayout.db as kdb
 
@@ -26,17 +28,24 @@ from ..circuits import MUX
 from ..macro_layout import MacroLayout
 from ..macro_layout.floorplan import ROW
 from ..pex.extract import GROUND, METALS, SUPPLIES, Device, Extraction
-from ..pex.reduce import Network, reduce
+from ..pex.reduce import Network, eliminate, join, reduce
 from . import cycles, ngspice, path
 from .cycles import START, TAIL, Op, Result
 
 VDD = "vdd"
+REST = "rest"  # as high as the supply, for transistors that only are loads. Their current does not count
+IDEAL = frozenset({GROUND, VDD, REST})
 ROWS_PER_LOAD = 16  # rows whose turned-off pass-gates are put on one point of a bitline
 TAU = 0.2  # ps, see pex.reduce. With 0.02 the delays are the same within 0.1 ps
 STEPS = (2.0, 1.0)  # ps between two points of a simulation at most; both give the same delays within 0.3 ps
-OPTIONS = ".option klu trtol=7"  # the usual trtol of 1 gives the same delays and takes 20 % longer
+# The usual trtol of 1 gives the same delays and takes 20 % longer. Without the resistors to ground some circuits have
+# no operating point, and these are far too large to change a result
+OPTIONS = ".option klu trtol=7 rshunt=1e15"
 FULL = 0.8  # part of the supply between 10 and 90 %, where a slew counts
 SLEW = FULL * cycles.SLEW  # ps, that of access.py
+# nets between standard cells that somebody looks for: ACT, the register of we, and with banks see banks.py
+HIDDEN = r"ctl_act|ctl_actn|ctl_wen|ctl_bank_clk|ctl_offq|off|bit\d+_line\d"
+LOADS, APART = 4, 3.0  # `cut` puts the loads on a net in up to so many places, one more for every so many um
 
 
 @dataclass(frozen=True)
@@ -44,7 +53,7 @@ class Model:
     """A macro ready to simulate. Bits, columns and rows are numbered as in the netlist."""
     network: Network
     rows: int
-    bits: int
+    bits: tuple[int, ...]  # that are simulated
     nodes: dict[str, str]  # what access.py calls a node -> its name in the network
     amps: dict[int, dict[str, str]]  # bit -> net on the gate, RDL or RDLB -> input transistor of the sense amplifier
     start: dict[str, float]  # node -> its voltage at the start as a part of the supply, but for the cells
@@ -53,16 +62,28 @@ class Model:
     logic: frozenset[str]  # transistors of the standard cells and of the wordline drivers
     cells: int  # bitcells in the layout, with dummies
     fins: tuple[int, int, int]  # of a cell's pull-up, pass-gate and pull-down
+    picked: dict[str, int] = field(default_factory=dict)  # further inputs, with the values that pick this array
 
     @property
     def words(self) -> int:
         return self.rows * MUX
 
+    @property
+    def mask(self) -> int:
+        """A word with a 1 in every bit that is simulated."""
+        return sum(1 << b for b in self.bits)
+
+    def pins(self) -> dict[str, tuple[str, ...]]:
+        """All inputs but clk and `picked`."""
+        return {"ce_in": ("ce_in",), "we_in": ("we_in",),
+                "addr_in": tuple(f"addr_in[{i}]" for i in range((self.words - 1).bit_length())),
+                "wd_in": tuple(self.nodes[f"wd{b}"] for b in self.bits)}
+
 
 def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, level: str = "nominal") -> Model:
     """Extract the macro, or `cell` if that is given: a copy with the same names in the same places."""
     if not isinstance(built, MacroLayout):
-        raise ValueError(f"{built.cell.name} has several arrays, and only macros of one can be simulated as a whole")
+        raise ValueError(f"{built.cell.name} has several arrays, see assembled.py")
     return from_extraction(built, pex.extract(layout, cell or built.cell, pex.process(level)))
 
 
@@ -70,7 +91,7 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
     rows, cols, bits = built.plan.rows, built.plan.cols, built.plan.cols // MUX
     real = (0, rows - 1)
     net, loads = _network(e, real, cols)
-    of = {n: e.net.get(n, n) for n in {*e.net, VDD}} | {VDD: VDD}
+    of = {n: e.net.get(n, n) for n in {*e.net, VDD}} | {VDD: VDD, REST: REST}
     signals = [p for p in built.pins if p not in SUPPLIES]
     small = reduce(net, of, TAU, keep=[*signals, *(d.g for d in loads), *(d.d for d in loads)])
     small.devices += loads
@@ -82,7 +103,7 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
                 for g in (f"RDL{b}", f"RDLB{b}")} for b in range(bits)}
     place = {d.name: d for d in small.devices}
     for b in range(bits):
-        nodes[f"rd{b}"] = f"rd_out[{b}]"
+        nodes |= {f"rd{b}": f"rd_out[{b}]", f"wd{b}": f"wd_in[{b}]"}
         for kind in ("RDL", "RDLB"):
             nodes[f"{kind.lower()}{b}"] = place[amps[b][f"{kind}{b}"]].g
         y = place[amps[b][f"RDL{b}"]].y
@@ -102,8 +123,9 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
         if r not in real:
             nodes[f"wl{r}_0"] = next(d.g for d in loads if of[d.g] == f"WL{r}")
 
-    hidden = _routed(built, e, ("ctl_act", "ctl_actn", "ctl_wen"))
-    act = {hidden["ctl_act"]: 0.0, hidden["ctl_actn"]: 1.0}
+    hidden = _routed(built, e, [n for n in built.routes if re.fullmatch(HIDDEN, n)])
+    idle = {"ctl_act": 0.0, "ctl_actn": 1.0, "off": 0.0, "ctl_offq": 0.0}
+    act = {hidden[n]: v for n, v in idle.items() if n in hidden}
     start = {n: 1.0 for d in small.devices for n in (d.d, d.g, d.s) if of[n].startswith("BL")}
     start |= {n: act[of[n]] for d in small.devices for n in (d.d, d.g, d.s) if of[n] in act}
 
@@ -112,7 +134,7 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
         return (any(r.x0 < x < r.x1 and r.y < y < r.y + ROW for r in built.plan.cell_rows)
                 or not d.model.endswith("sram") and any(of[n].startswith(("XA", "XB", "WL")) for n in (d.g, d.d, d.s)))
 
-    return Model(small, rows, bits, nodes, amps, start, of, hidden,
+    return Model(small, rows, tuple(range(bits)), nodes, amps, start, of, hidden,
                  frozenset(d.name for d in small.devices if in_logic(d)), *_cells(e))
 
 
@@ -174,7 +196,7 @@ def _network(e: Extraction, real: tuple[int, ...], cols: int) -> tuple[Network, 
         return n if own in used else GROUND
 
     net = Network([replace(d, d=node(d.d), g=node(d.g), s=node(d.s)) for d in devices],
-                  fixed=frozenset({GROUND, VDD}))
+                  fixed=IDEAL)
     for a, b, ohm, _ in e.resistors:
         if e.net.get(a) in used:
             net.resistor(node(a), node(b), ohm)
@@ -204,7 +226,7 @@ class _Finder:
         return min(self.by_gate[line], key=lambda d: abs(d.y - y)).g
 
 
-def _routed(built: MacroLayout, e: Extraction, names: tuple[str, ...]) -> dict[str, str]:
+def _routed(built: MacroLayout, e: Extraction, names: list[str]) -> dict[str, str]:
     """The names in the extraction of nets between standard cells. They have no labels, so they are found by
     where their wires are."""
     at = defaultdict(list)
@@ -223,19 +245,95 @@ def _routed(built: MacroLayout, e: Extraction, names: tuple[str, ...]) -> dict[s
     return out
 
 
+# --- parts of a macro ----------------------------------------------------------------------------------------
+
+def few(m: Model, bits: tuple[int, ...], inputs: bool = False) -> Model:
+    """The same macro with fewer bits, which is much faster to simulate. The others stay as loads on the lines that they
+    share, and so do all wordlines but the two with real cells. With `inputs` the loads on the inputs stay as well.
+    Those on clk always do."""
+    needed = cone(m.network.devices, m.of, {m.of[m.nodes[f"rd{b}"]] for b in bits})
+    devices = [d for d in m.network.devices if {m.of[d.d], m.of[d.s]} & needed]
+    wordlines = {f"wl{r}" for r in (0, m.rows - 1)}
+    names = [n for n in cycles.probes(m.rows, bits) if not n.startswith("wl") or n.partition("_")[0] in wordlines]
+    nodes = {n: m.nodes[n] for n in (*names, *(f"wd{b}" for b in bits))}
+    part = replace(m, bits=bits, nodes=nodes, amps={b: m.amps[b] for b in bits})
+    pins = [*m.picked, *(p for group in part.pins().values() for p in group)]
+    net = cut(m, devices, [*nodes.values(), "clk", *pins], () if inputs else pins)
+    left = {n for d in net.devices for n in (d.d, d.g, d.s)}
+    return replace(part, network=net, start={n: v for n, v in m.start.items() if n in left})
+
+
+def cone(devices: Iterable[Device], of: dict[str, str], nets: set[str], stop: Collection[str] = ()) -> set[str]:
+    """All nets that can influence `nets`: those behind a transistor with one end on them, and on its gate. What is
+    behind those in `stop` does not count."""
+    at_end = defaultdict(list)
+    for d in devices:
+        for n in (d.d, d.s):
+            at_end[of[n]].append(d)
+    found, todo = set(), list(nets)
+    while todo:
+        net = todo.pop()
+        if net not in found and net not in (*SUPPLIES, *IDEAL, *stop):
+            found.add(net)
+            todo += [of[n] for d in at_end[net] for n in (d.d, d.g, d.s)]
+    return found
+
+
+def cut(m: Model, devices: list[Device], pins: Iterable[str], light: Collection[str] = ()) -> Network:
+    """These transistors with the wires between them and to `pins`, which are nodes. All others with a gate on one of
+    these wires stay as loads, in a few places for each net. Only the nets of the nodes in `light` get none."""
+    pins, chosen = list(pins), {d.name for d in devices}
+    alive = {m.of[n] for d in devices for n in (d.d, d.g, d.s)} | {m.of[p] for p in pins}
+    loads = defaultdict(list)
+    loaded = alive - {*SUPPLIES, *IDEAL, *(m.of[n] for n in light)}
+    for d in m.network.devices:
+        if d.name not in chosen and m.of[d.g] in loaded:
+            loads[m.of[d.g], d.model, *_at_rest(m, d)].append(d)
+    devices = list(devices)
+    for (_, _, drain, source_), group in loads.items():
+        extent = max(max(v) - min(v) for v in ([d.x for d in group], [d.y for d in group]))
+        count = min(LOADS, len(group), 1 + int(extent / APART))
+        group.sort(key=lambda d: (d.x, d.y))
+        for i in range(count):
+            part = group[len(group) * i // count:len(group) * (i + 1) // count]
+            devices.append(replace(part[len(part) // 2], d=drain, s=source_, nfin=sum(d.nfin for d in part)))
+    net = replace(m.network, devices=devices)
+    net = join(net, {n: VDD if m.of[n] == "VDD" else GROUND
+                     for n in {*net.g, *net.c} - net.fixed if m.of[n] not in alive})
+    eliminate(net, TAU, pins)
+    return net
+
+
+def _at_rest(m: Model, d: Device) -> tuple[str, str]:
+    """Voltages at the drain and the source of a transistor that only is a load. In a cell one of the two pass-gates has
+    a 0 behind it and turns on. Its bitline is at the supply."""
+    if d.model[0] == "p":
+        return REST, REST
+    line = next((of for n in (d.d, d.s) if "BL" in (of := m.of[n])), None)
+    if d.model != "nmos_sram" or line is None:
+        return GROUND, GROUND
+    return REST, REST if "BLB" in line else GROUND
+
+
+# --- simulations -----------------------------------------------------------------------------------------------
+
+def supplies(vdd: float) -> list[str]:
+    return [f"vdd {VDD} 0 {vdd}", f"vrest {REST} 0 {vdd}"]
+
+
 def deck(m: Model, vdd: float, memory: dict[int, int], flip: bool = False) -> list[str]:
     """The macro as ngspice lines, with a supply and the voltages at the start."""
     shifted = {}
     for b, inputs in m.amps.items():
         against = int((b % 2 == 0) ^ flip)  # the value that this amplifier's offset works against
         shifted[inputs[f"RDL{b}" if against else f"RDLB{b}"]] = f"shifted{b}"
-    out = [f"vdd {VDD} 0 {vdd}"]
+    out = supplies(vdd)
     out += [f"voffset{shifted[d.name][7:]} {d.g} {shifted[d.name]} {path.OFFSET}" for d in m.network.devices
             if d.name in shifted]
     out += replace(m.network, devices=[replace(d, g=shifted.get(d.name, d.g)) for d in m.network.devices]).spice()
     start = dict(m.start)
     for r in (0, m.rows - 1):
-        for b in range(m.bits):
+        for b in m.bits:
             for c in range(MUX):
                 value = memory[MUX * r + c] >> b & 1
                 start |= {m.nodes[f"q{r}_{b}_{c}"]: value, m.nodes[f"qb{r}_{b}_{c}"]: 1 - value}
@@ -249,32 +347,34 @@ def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, v
             loads: tuple[float, ...] | None = None) -> tuple[Result, cycles.Waves]:
     """Run `ops`, one per clock cycle of `cycle` ps, like access.simulate. `setup` and `hold` can have one value for
     each input, as {"we_in": ...}. Without `hold`, inputs keep their value until `setup` before the next edge. Slews
-    are 10 to 90 %, in ps, and `loads` are the fF on each output. The waves have the nodes of access.py, and the
-    current out of the source of each supply and pin as i(vdd), i(clk), ..."""
+    are 10 to 90 %, in ps, and `loads` are the fF on each output that is simulated. The waves have the nodes of
+    access.py, and the current out of the source of each supply and pin as i(vdd), i(clk), ..."""
     if any(op.ce and op.addr // MUX not in (0, m.rows - 1) for op in ops):
         raise ValueError(f"only the addresses of rows 0 and {m.rows - 1} have real cells")
     memory = {MUX * r + c: 0 for r in (0, m.rows - 1) for c in range(MUX)} | (memory or {})
     first = first_edge(clk_slew, slew)
     stop = first + len(ops) * cycle + TAIL
     lines = deck(m, vdd, memory, flip)
-    inputs = {"ce_in": lambda op: int(op.ce), "we_in": lambda op: int(op.we)}
-    inputs |= {f"addr_in[{i}]": lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())}
-    inputs |= {f"wd_in[{b}]": lambda op, b=b: op.data >> b & 1 for b in range(m.bits)}
+    values = {"ce_in": [lambda op: int(op.ce)], "we_in": [lambda op: int(op.we)],
+              "addr_in": [lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())],
+              "wd_in": [lambda op, b=b: op.data >> b & 1 for b in m.bits]}
     lines.append(source("clk", cycles.clock(len(ops), cycle, high, clk_slew / FULL, first), vdd))
-    for pin, value in inputs.items():
-        name = pin.split("[")[0]
+    for name, pins in m.pins().items():
         before, after = (x[name] if isinstance(x, dict) else x for x in (setup, hold))
-        points = (_steady(ops, value, cycle, before, slew / FULL, first) if after is None else
-                  cycles.wave(ops, value, cycle, before, after, slew / FULL, first))
-        lines.append(source(pin, points, vdd))
-    lines += [f"Cload{b} rd_out[{b}] 0 {fF}f" for b, fF in enumerate(loads or (cycles.RD_LOAD,) * m.bits)]
+        for pin, value in zip(pins, values[name], strict=True):
+            points = (_steady(ops, value, cycle, before, slew / FULL, first) if after is None else
+                      cycles.wave(ops, value, cycle, before, after, slew / FULL, first))
+            lines.append(source(pin, points, vdd))
+    lines += [source(pin, [(0, value), (stop, value)], vdd) for pin, value in m.picked.items()]
+    lines += [f"Cload{b} {m.nodes[f'rd{b}']} 0 {fF}f"
+              for b, fF in zip(m.bits, loads or (cycles.RD_LOAD,) * len(m.bits), strict=True)]
 
-    bits = tuple(range(m.bits))
-    vectors = {n: f"v({m.nodes[n]})" for n in cycles.probes(m.rows, bits)}
-    currents = {f"i({p})": f"i(v{p})" for p in ("clk", *inputs)} | {"i(vdd)": "i(vdd)"}
+    vectors = {n: f"v({m.nodes[n]})" for n in cycles.probes(m.rows, m.bits) if n in m.nodes}
+    currents = {f"i({p})": f"i(v{p})" for p in ("clk", *(p for group in m.pins().values() for p in group))}
+    currents["i(vdd)"] = "i(vdd)"
     w = transient(lines, vectors | currents, stop, corner, temperature)
     w.v |= {n: [-x for x in w.v[n]] for n in currents}  # ngspice counts the current into a source
-    return cycles.judge(w, ops, cycle, m.rows, bits, memory, vdd, stop, first), w
+    return cycles.judge(w, ops, cycle, m.rows, m.bits, memory, vdd, stop, first), w
 
 
 def first_edge(clk_slew: float = SLEW, slew: float = SLEW) -> float:

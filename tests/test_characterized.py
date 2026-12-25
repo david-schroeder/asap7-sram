@@ -1,16 +1,18 @@
 """The timing and power in the views: they belong to the macro that is built, a change of anything they depend on is
-noticed, and the whole macro works with exactly the times that the views promise, but not with shorter ones."""
+noticed, and the whole macro works with exactly the times that the views promise, but not with shorter ones. All
+macros that have results are tested."""
 import json
+import re
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import needs_pdk, needs_sim, without
 
-from asap7_sram import characterized, geom, macro_layout, views
-from asap7_sram.cells import BITCELLS
+from asap7_sram import characterized, cli, geom, macro_layout, views
 from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
-from asap7_sram.sim import characterize, constraints, cycles, extracted
+from asap7_sram.sim import assembled, characterize, constraints, cycles, extracted
 from asap7_sram.sim.characterize import CONSTRAINT_SLEWS, CORNERS, LOAD, SLEWS
 
 pytestmark = [needs_pdk, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
@@ -19,10 +21,11 @@ AT = CONSTRAINT_SLEWS.index(80.0)
 INPUTS = views.INPUTS
 
 
-@pytest.fixture(scope="module")
-def macro():
+@pytest.fixture(scope="module", params=sorted(p.stem for p in characterized.FOLDER.glob("*.json")))
+def macro(request):
+    words, bits = map(int, re.findall(r"\d+", request.param))
     ly = geom.new_layout()
-    return ly, macro_layout.build(ly, BITCELLS["111"], 16, 32)
+    return ly, cli._build_macro(ly, Namespace(cell="111", words=words, bits=bits, rows=None, cols=None, lvt=False))
 
 
 @pytest.fixture(scope="module")
@@ -47,8 +50,8 @@ def test_stale_results_are_refused(macro, tmp_path, monkeypatch):
     prints = characterized.fingerprint(built, ly)
     assert characterized.fingerprint(built, ly) == prints
 
-    damaged, cell = without(ly, built.cell, "m2", built.routes["YB3"].shapes[0][1])
-    for shapes, same in ((without(ly, built.cell, "m2"), True), ((damaged, cell), False)):
+    for shapes, same in ((without(ly, built.cell, "m4"), True),
+                         (without(ly, built.cell, "m4", built.pins["clk"][0]), False)):
         assert (characterized.digest(characterized._shapes(*shapes)) == prints["layout"]) == same
 
     code = "def f():\n    return 1\n"
@@ -85,17 +88,18 @@ def test_short_inputs_turn_back_before_the_supply(setup, hold, top):
 
 def test_search_finds_the_shortest_time_that_works(monkeypatch):
     """Or says that there is none in its range, instead of returning where it started."""
-    monkeypatch.setattr(constraints, "front", lambda m, names: None)
+    monkeypatch.setattr(constraints, "front", lambda m, name, apart: Namespace(pins={name: ()}))
 
-    def search(shortest: float) -> float:
+    def search(shortest: float, guess: tuple[float, float] | None = None) -> float:
         monkeypatch.setattr(constraints, "_run", lambda f, setup, offsets, *_: {
             n: [i == 0 or x >= shortest for i, x in enumerate(xs)] for n, xs in offsets.items()})
-        return constraints.search(None, ("we_in",), None, "TT", 0.7, 25, 80, 80, 600)["we_in"]
+        return constraints.search(None, "we_in", None, "TT", 0.7, 25, 80, 80, 600, guess=guess)["we_in"]
 
-    assert 20 <= search(20) <= 20 + constraints.STEP
-    for shortest, complaint in ((1000, "where the search starts"), (-1000, "still works")):
-        with pytest.raises(RuntimeError, match=complaint):
-            search(shortest)
+    for guess in (None, *((x, off) for x in (20, 23, 10, 70, -90, 500) for off in (characterize.NEAR, 50))):
+        assert 20 <= search(20, guess) <= 20 + constraints.STEP, guess  # also with a wrong guess
+        for shortest, complaint in ((1000, "where the search starts"), (-1000, "still works")):
+            with pytest.raises(RuntimeError, match=complaint):
+                search(shortest, guess)
 
 
 def test_corners_are_in_order(results):
@@ -121,30 +125,54 @@ def test_margins_cover_what_they_are_for(results):
 
 
 @needs_sim
-def test_macro_works_with_the_times_in_the_views(macro, described):
+def test_macro_works_with_the_times_in_the_views(macro, described, results):
     """All inputs are right only from their setup time before to their hold time after an edge, and the cycle is the
-    shortest one. That works even with the slowest wires. With 15 ps or 12 % less than what the search found, something
-    has to go wrong."""
-    ly, built = macro
-    models = {level: extracted.model(built, ly, level=level) for level in ("nominal", "high")}
-    ops, memory = characterize._sequence(models["nominal"])
+    shortest one. That works at every corner, in the array that gets clk first and in the one that gets it last. With
+    15 ps or 12 % less than what the search found, something has to go wrong.
 
-    def run(process: str, level: str, less: str) -> tuple[cycles.Result, float]:
+    With the slowest wires the cycle and the delay have to be longer than in the views, by what "slow wires" in the
+    results says, and setup and hold as long as they say there if that is more. Large arrays are simulated with their
+    first and last bit."""
+    ly, built = macro
+    models = {}
+    for level in ("nominal", "high"):
+        blocks = assembled.blocks(built, ly, level)
+        for place, m in (("first", blocks[0].near), ("last", blocks[-1].far)):
+            models[level, place] = m if len(m.bits) <= 8 else extracted.few(m, (m.bits[0], m.bits[-1]))
+
+    def longer(process: str, level: str) -> float:
+        nominal, slow = results[process]["checks"]["slow wires"]
+        return slow / nominal if level == "high" else 1.0
+
+    def run(process: str, level: str, less: str, place: str) -> tuple[bool, float, cycles.Result]:
         c, t = next(c for c in CORNERS if c.process == process), described[process].timing
         times = {kind: {n: 1000 * t.constraint(kind, n)[AT][AT] - (characterized.CONSTRAINT + 15) * (less == kind)
                         for n in INPUTS} for kind in ("setup", "hold")}
-        cycle = 1000 * t.min_period * (0.88 / characterized.PERIOD if less == "period" else 1)
-        r = extracted.simulate(models[level], ops, cycle=cycle, memory=dict(memory), clk_slew=80, slew=80,
-                               loads=(LOAD,) * 8, **times, **characterize._settings(c))
-        return r, 1000 * t.clk_to_out[SLEWS.index(80.0)][characterize.LOADS.index(LOAD)]
-
-    cases = [*((c.process, "high", "") for c in CORNERS), ("TT", "nominal", ""),
-             *(("TT", "nominal", less) for less in ("setup", "hold", "period"))]
-    with ThreadPoolExecutor(characterized.JOBS) as pool:
-        found = dict(zip(cases, pool.map(lambda case: run(*case), cases)))
-    for case, (r, promised) in found.items():
+        if level == "high":
+            checks = results[process]["checks"]
+            times = {kind: {n: max(x, checks[f"{kind} of {n}, slow wires"][1]) for n, x in of.items()}
+                     for kind, of in times.items()}
+        cycle = 1000 * t.min_period * longer(process, level) * (0.88 / characterized.PERIOD if less == "period" else 1)
+        m = models[level, place]
+        ops, memory = characterize._sequence(m)
+        r = extracted.simulate(m, ops, cycle=cycle, memory=memory, clk_slew=80, slew=80, loads=(LOAD,) * len(m.bits),
+                               **times, **characterize._settings(c))
         slowest = max((c.delay for c in r.cycles[1:] if c.delay), default=0.0)
-        good = characterize._right(r) and slowest < promised
-        assert good == (not case[2]), (case, promised, r)
-        if case == ("TT", "nominal", ""):
-            assert slowest == pytest.approx(promised / characterized.DELAY, rel=0.03)
+        return characterize._right(r), slowest, r
+
+    cases = [*((c.process, level, "") for level in ("nominal", "high") for c in CORNERS),
+             *(("TT", "nominal", less) for less in ("setup", "hold", "period"))]
+    places = ("first",) if isinstance(built, macro_layout.MacroLayout) else ("first", "last")
+    with ThreadPoolExecutor(characterized.JOBS) as pool:
+        jobs = {(case, place): pool.submit(run, *case, place) for case in cases for place in places}
+        found = {k: f.result() for k, f in jobs.items()}
+    for case in cases:
+        process, level, less = case
+        outcomes = [found[case, place] for place in places]
+        clk_to_out = described[process].timing.clk_to_out
+        promised = 1000 * clk_to_out[SLEWS.index(80.0)][characterize.LOADS.index(LOAD)] * longer(process, level)
+        slowest = max(delay for _, delay, _ in outcomes)
+        good = all(right for right, *_ in outcomes) and slowest < promised
+        assert good == (not less), (case, promised, outcomes)
+        if not less:
+            assert slowest == pytest.approx(promised / characterized.DELAY, rel=0.03), case
