@@ -7,7 +7,8 @@ from itertools import permutations
 
 import klayout.db as kdb
 
-from .. import tech
+from .. import banks, tech
+from ..banks import Bank
 from ..control import Netlist, Timing, bit_slice, control
 from ..geom import dbu
 from ..verify.lvs import Mos
@@ -21,8 +22,12 @@ from .openroad import M3_OFFSET, TRACK, Net, Site
 REVERSED_INPUTS = {"AND4x1": "ABCD"}
 
 PIN_LENGTH = 84  # nm of M4 at the edge of the macro
+# nm from the end of a line in the last bank to the edge. rd_out may have the same track, and needs M4 as far as to the
+# left of the two supply straps there, where it can go down
+END = 240
 PIN_BELOW = 60  # nm of M3 at the lower edge of an array that is part of a larger macro
 CLOCKS = {"clk": "clk", "clk_bits": "clk"}  # pins of such an array. The bit slices get a way of their own for clk
+OF_A_BIT = ("wd_in", "rd_out", "line")  # what the pins of the bit slices start with
 CONTACT = 45  # nm that the data path's lines are continued into the cell rows
 # Lines over all columns that a read waits for, by the row that their drivers get, from the top. In 64 rows the placer
 # puts these up to 8 um away, where there is room, and that much of 18 nm wide wire costs more than the gates before it.
@@ -64,22 +69,29 @@ class Part:
                 for m in replace(self.netlist, gates=gates).devices()]
 
 
-def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = False) -> list[Part]:
+def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = False, bank: Bank | None = None) -> list[Part]:
     """The control logic, then the bit slices. The names are those of the data path and of the macro's pins."""
-    n = control(rows, timing, lvt)
+    n = banks.control_logic(rows, bank, timing, lvt) if bank else control(rows, timing, lvt)
+    one = banks.bit_slice(bank, lvt) if bank else bit_slice(lvt)
     names = {"ce": "ce_in", "we": "we_in"}
     names |= {p: f"addr_in[{p[4:]}]" for p in n.pins if re.fullmatch(r"addr\d+", p)}
     return [Part("ctl_", n, names),
-            *(Part(f"bit{i}_", bit_slice(lvt), {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
-                                             **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB")}})
+            *(Part(f"bit{i}_", one, {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
+                                     **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB")},
+                                     **{p: f"{p}[{i}]" for p in one.pins if p.startswith("line")}})
               for i in range(bits))]
 
 
 def pin_names(all_parts: list[Part]) -> list[str]:
-    """Signal pins of the macro. FakeRAM's names, but from the lower end of the macro up."""
+    """Signal pins of the macro. FakeRAM's names, but from the lower end of the macro up. An array of a bank also has
+    the lines between the banks."""
     n = sum(p.startswith("addr") for p in all_parts[0].netlist.pins)
     return [*(f"addr_in[{i}]" for i in range(n)), "we_in", "ce_in", "clk",
-            *(f"{s}[{i}]" for i in range(len(all_parts) - 1) for s in ("wd_in", "rd_out"))]
+            *(p.names[s] for p in all_parts[1:] for s in ("wd", *_lines(p), "rd") if s in p.netlist.pins)]
+
+
+def _lines(part: Part) -> list[str]:
+    return [p for p in part.netlist.pins if p.startswith("line")]
 
 
 def connect(all_parts: list[Part], seat: Seat | None = None) -> dict[str, Net]:
@@ -210,7 +222,7 @@ def pins_below(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net],
     cells = {k: v for part in all_parts for k, v in part.cells().items()}
     tracks = [x for x in range(M3_OFFSET, math.floor(plan.width), TRACK)
               if all(abs(x - s.x) > s.width / 2 + TRACK for s in plan.straps)]
-    names = [n for n in pin_names(all_parts) if n not in CLOCKS and not n.startswith(("wd_in", "rd_out"))]
+    names = [n for n in pin_names(all_parts) if n not in CLOCKS and not n.startswith(OF_A_BIT)]
     control = all_parts[0]
     starts = {control.prefix + g.name for g in control.netlist.gates if "set_n" in g.nets.values()}
     out = {}
@@ -225,12 +237,17 @@ def pins_below(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net],
 
 
 def macro_pins(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net], sites: dict[str, Site],
-               seat: Seat | None = None) -> dict[str, tuple[str, Rect]]:
+               seat: Seat | None = None, bank: Bank | None = None) -> dict[str, tuple[str, Rect]]:
     """Pins on M4 at the right edge: those of the bits next to their cells, or where they cross the next array. In a
-    macro of one array the others are spread out below."""
-    names, bits = pin_names(all_parts), len(all_parts) - 1
+    macro of one array the others are spread out below. In a bank, what comes from the left has its pins on the piece
+    of the crossing line beside the column blocks."""
+    names = pin_names(all_parts)
+    of_bits, others = ([n for n in names if n.startswith(OF_A_BIT) == x] for x in (True, False))
     cells = {k: v for part in all_parts for k, v in part.cells().items()}
     tracks = plan.m4_tracks(M4_TRACK, plan.height - M4_TRACK)  # a via on the outermost would leave the macro
+    if bank:  # wd_in of a spare bit is tied to VSS at the edge
+        ties = [sum(plan.crossing("wd_in", i)[1::2]) / 2 for i in range(len(all_parts) - 1)]
+        tracks = [t for t in tracks if all(abs(t - y) > M4_TRACK for y in ties)]
     out = {}
 
     def add(name: str, y: float) -> None:
@@ -239,18 +256,20 @@ def macro_pins(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net], sit
         tracks[:] = [t for t in tracks if abs(t - y) > M4_TRACK]
         out[name] = "m4", (plan.width - PIN_LENGTH, y - 12, plan.width, y + 12)
 
-    for name in names[-2 * bits:]:
-        if seat is Seat.INNER:
-            signal, bit = name.rstrip("]").split("[")
+    for name in of_bits:
+        signal, bit = name.rstrip("]").split("[")
+        if seat is Seat.INNER or bank and signal != "rd_out":
             _, y0, x1, y1 = plan.crossing(signal, int(bit))
-            out[name] = "m4", (x1 - PIN_LENGTH, y0, x1, y1)
+            from_left = bank and signal != f"line{bank.index}"
+            x0 = plan.right + TAP if from_left else x1 - PIN_LENGTH
+            out[name] = "m4", (x0, y0, x1 - END if from_left and bank.last else x1, y1)
             continue
         cell, pin = nets[name].ends[0]
         _, y = _point(plan, cells[cell], pin, sites[cell])
         add(name, min(tracks, key=lambda t: abs(t - y)))
     if seat:
         return out
-    lowest, others, below = min(plan.cell_rows[s.row].y for s in sites.values()), names[:-2 * bits], []
+    lowest, below = min(plan.cell_rows[s.row].y for s in sites.values()), []
     for t in tracks:
         if t < lowest - M4_TRACK / 2 and (not below or t - below[-1] > M4_TRACK):
             below.append(t)

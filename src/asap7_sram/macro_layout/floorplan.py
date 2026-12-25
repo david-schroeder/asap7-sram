@@ -29,6 +29,7 @@ from enum import Enum
 import klayout.db as kdb
 
 from .. import tech
+from ..banks import Bank
 from ..cells import Bitcell, load_block
 from ..cells.periphery import BIT
 from ..cells.sense_amp import END_CELL
@@ -51,6 +52,7 @@ M4_STRAPS = {"VSS": 96, "VDD": 624}  # lower edges, repeated with the pitch of a
 # M4 tracks within a bit on which the lines of one array cross another. They keep clear of the supplies, of the
 # write lines and of each other's neighbouring tracks
 CROSSING = {"wd_in": 300, "rd_out": 828}
+LINES = {"line0": 828, "line1": 540, "line2": 444}  # the same for the lines between banks, where no rd_out crosses
 
 Rect = tuple[float, float, float, float]
 
@@ -134,12 +136,12 @@ class Floorplan:
 
     def crossing(self, signal: str, bit: int) -> Rect:
         """The line on which `signal` of this bit crosses an array."""
-        y = self.origin[1] + BIT * bit + CROSSING[signal]
+        y = self.origin[1] + BIT * bit + {**CROSSING, **LINES}[signal]
         return 0, y - M4_TRACK / 4, self.width, y + M4_TRACK / 4
 
 
 def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, bottom_rows: int,
-         seat: Seat | None = None) -> Floorplan:
+         seat: Seat | None = None, bank: Bank | None = None) -> Floorplan:
     """Floorplan with `bottom_rows` cell rows below the wordline drivers."""
     layer = datapath.layout().layer(*tech.LAYERS["boundary"])
     outline = kdb.Region(datapath.begin_shapes_rec(layer)).merged()
@@ -179,6 +181,5 @@ def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, botto
         straps.append(Strap(net, width - a, M3_STRAP, lowest, highest, highest))
     plan = Floorplan(rows, cols, width, height, (dx, dy), corner, right, below, drivers, tuple(cell_rows),
                      tuple(straps))
-    if seat is Seat.CROSSED:
-        plan = replace(plan, crossings=tuple(plan.crossing(s, i) for i in range(cols // MUX) for s in CROSSING))
-    return plan
+    crossing = bank.passing() if bank else CROSSING if seat is Seat.CROSSED else ()
+    return replace(plan, crossings=tuple(plan.crossing(s, i) for i in range(cols // MUX) for s in crossing))

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import klayout.db as kdb
 
+from ..control import OUTPUTS
 from ..views import M4_LENGTH, M4_OFFSET, M4_TRACK
 from . import stdcells
 from .floorplan import CPP, TAP, CellRow, Floorplan, Rect
@@ -270,7 +271,7 @@ def _write_def(path: Path, plan: Floorplan, cells: dict[str, str], nets: dict[st
 
     def pin(name: str) -> str:
         metal, (x0, y0, x1, y1) = nets[name].pin
-        driven = any(p in ("Y", "QN", "H") for _, p in nets[name].ends)
+        driven = any(p in OUTPUTS for _, p in nets[name].ends)
         return (f"- {name} + NET {name} + DIRECTION {'OUTPUT' if driven else 'INPUT'} + USE SIGNAL + LAYER "
                 f"{metal.upper()} {_point(0, 0)} {_point(x1 - x0, y1 - y0)} + FIXED {_point(x0, y0)} N ;")
 

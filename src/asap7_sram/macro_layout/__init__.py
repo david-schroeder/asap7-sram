@@ -16,6 +16,7 @@ from pathlib import Path
 import klayout.db as kdb
 
 from .. import macro, tech, views
+from ..banks import Bank
 from ..cells import Bitcell
 from ..circuits import MUX
 from ..control import SUFFIX, Timing
@@ -94,26 +95,26 @@ class MacroLayout:
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing = Timing(),
           name: str | None = None, folder: Path | None = None, lvt: bool = False, seat: Seat | None = None,
-          bottom_rows: int = 1) -> MacroLayout:
+          bottom_rows: int = 1, bank: Bank | None = None) -> MacroLayout:
     """One array with rows * 4 words of cols / 4 bits: a macro, or with a `seat` a part of a larger one. `folder` keeps
-    the files of OpenROAD, `lvt` puts LVT cells on the critical path, and `bottom_rows` is the least number of cell
-    rows below the wordline drivers."""
+    the files of OpenROAD, `lvt` puts LVT cells on the critical path, `bottom_rows` is the least number of cell
+    rows below the wordline drivers, and `bank` tells which words of a larger macro it has, if not all."""
     if rows > 64:
         raise ValueError("macros have up to 64 rows: with more, XA enters on M4, which logic.lines does not look at")
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
-            return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows)
+            return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows, bank)
     folder.mkdir(parents=True, exist_ok=True)
     datapath = layout.cell(f"datapath_{rows}x{cols}") or macro.datapath(layout, bitcell, rows, cols)
     bits = cols // MUX
-    parts = logic.parts(rows, bits, timing, lvt)
+    parts = logic.parts(rows, bits, timing, lvt, bank)
     cells = {k: v for part in parts for k, v in part.cells().items()}
     needed = sum(stdcells.cell(c).width for c in parts[0].cells().values())
     most = FILL if rows < 64 else FILL_64 if seat else FILL_64_ALONE
 
     failed = []
     for bottom_rows in range(bottom_rows, MOST_ROWS + 1):
-        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows, seat)
+        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows, seat, bank)
         nets = logic.connect(parts, seat)
         joints = logic.lines(datapath, plan, nets)
         for net, line in joints.items():
@@ -128,7 +129,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
                     free[k] += LANE
         if needed > most * sum(plan.cell_rows[k].x1 - x for k, x in free.items()):
             continue
-        for net, pin in logic.macro_pins(plan, parts, nets, sites, seat).items():
+        for net, pin in logic.macro_pins(plan, parts, nets, sites, seat, bank).items():
             nets[net].pin = pin
         if rows >= 64:
             sites |= logic.place_drivers(plan, parts, nets)
