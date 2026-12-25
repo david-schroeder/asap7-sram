@@ -10,7 +10,7 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
-| Cells with more ports | 1R1W, 108 × 297 nm (0.0321 µm², 1.38 times the 6T cell), and 2R2W, 216 × 297 nm (0.0642 µm², 2.75 times), with real ports that all work at the same time. Only cells and arrays so far, no circuits around them |
+| Cells with more ports | 1R1W, 108 × 297 nm (0.0321 µm², 1.38 times the 6T cell), 2R1W, 108 × 378 nm (0.0408 µm², 1.75 times), and 2R2W, 216 × 297 nm (0.0642 µm², 2.75 times), with real ports that all work at the same time. Only cells and arrays so far, no circuits around them |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
 | Write mask | optional, one bit of it for every bit of data or for a group of bits, as `w_mask_in` like in FakeRAM; makes the circuits 54 nm wider, and with a bit for every bit of data each array of a macro with banks 0.43 µm |
@@ -41,7 +41,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ```
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
-asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS; --cell 1r1w or 2r2w for more ports
+asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS; --cell 1r1w, 2r1w or 2r2w for more ports
 asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
@@ -68,7 +68,7 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
    and power numbers are missing)
 7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, ~~control logic for 128 rows
    and for write masks~~, ~~a timing chosen by size~~, other column muxes
-8. Several ports: ~~1R1W and 2R2W cells and arrays~~, a 2R1W cell, then local sensing, control logic and views for them
+8. Several ports: ~~1R1W, 2R1W and 2R2W cells and arrays~~, then local sensing, control logic and views for them
 
 ## Limits of the checks
 

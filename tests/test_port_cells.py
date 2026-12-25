@@ -5,7 +5,7 @@ import pytest
 from conftest import needs_klayout, needs_sim, without
 
 from asap7_sram import array, geom
-from asap7_sram.cells import BITCELLS, Bitcell1R1W, Bitcell2R2W
+from asap7_sram.cells import BITCELLS, Bitcell1R1W, Bitcell2R1W, Bitcell2R2W
 from asap7_sram.cells.bitcell import reference_devices
 from asap7_sram.ports import SINGLE, CellType, Port
 from asap7_sram.sim import margins, port_margins
@@ -37,6 +37,11 @@ def first_cell(bitcell, *rects):
     (Bitcell1R1W, "v1", [(-9, 247, 9, 265)]),
     (Bitcell1R1W, "v0", [(29, 207, 47, 225)]),
     (Bitcell1R1W, "v2", [(63, 288, 81, 306)]),
+    (Bitcell2R1W, "gcut", [(0, 310, 54, 327)]),
+    (Bitcell2R1W, "gate", [(71, 305, 91, 325)]),
+    (Bitcell2R1W, "lvt", [(0, 310, 108, 378)]),
+    (Bitcell2R1W, "v1", [(-9, 328, 9, 346)]),
+    (Bitcell2R1W, "m1", [(63, 240, 81, 260)]),
     (Bitcell2R2W, "gcut", [(0, 234.5, 54, 251.5)]),
     (Bitcell2R2W, "gcut", [(54, 126.5, 162, 143.5)]),
     (Bitcell2R2W, "lig", [(95, 60, 120, 80)]),
@@ -48,7 +53,9 @@ def first_cell(bitcell, *rects):
     (Bitcell2R2W, "v2", [(99, 102.5, 117, 120.5)]),
     (Bitcell2R2W, "m3", [(207, 241, 225, 251)]),  # between the vias to M2 and M4
 ], ids=["1r1w: wordlines shorted", "1r1w: stack cut off from Q", "1r1w: wrong threshold", "1r1w: no read bitline",
-        "1r1w: one pass gate not driven", "1r1w: no read wordline", "2r2w: wordlines shorted", "2r2w: Q shorted to QB",
+        "1r1w: one pass gate not driven", "1r1w: no read wordline", "2r1w: read wordlines shorted",
+        "2r1w: second stack cut off from Q", "2r1w: wrong threshold in one stack", "2r1w: no second read bitline",
+        "2r1w: write wordline cut", "2r2w: wordlines shorted", "2r2w: Q shorted to QB",
         "2r2w: no bar of QB", "2r2w: no bar of Q", "2r2w: Q in two halves", "2r2w: QB in two halves",
         "2r2w: wrong threshold", "2r2w: no read bitline", "2r2w: no VDD", "2r2w: landing cut in two"])
 def test_broken_array_fails_lvs(bitcell, layer, rects):
@@ -57,7 +64,7 @@ def test_broken_array_fails_lvs(bitcell, layer, rects):
     assert not matches(*without(ly, top, layer, *first_cell(bitcell, *rects)), bitcell)
 
 
-@pytest.mark.parametrize("bitcell", [Bitcell1R1W, Bitcell2R2W])
+@pytest.mark.parametrize("bitcell", [Bitcell1R1W, Bitcell2R1W, Bitcell2R2W])
 def test_dummy_bitlines_have_to_be_tied(bitcell):
     """The ties sit in the row ends of the first column, which is a dummy."""
     ly, top = finished(bitcell)
@@ -72,6 +79,8 @@ def test_dummy_bitlines_have_to_be_tied(bitcell):
     (Bitcell1R1W, "lig", [(22, 208, 30, 224)], "V0.LIG.A.1"),
     (Bitcell1R1W, "m3", [(9, 100, 32, 200)], "M3.W.1"),
     (Bitcell1R1W, "lvt", [(0, 237, 108, 250)], "SRAM.LVT.ACTIVE.EN.3-4"),
+    (Bitcell2R1W, "m1", [(27, 312, 45, 321)], "M1.S.2"),
+    (Bitcell2R1W, "gcut", [(0, 310, 54, 313)], "GCUT.W.1"),
     (Bitcell2R2W, "lig", [(76, 60, 80, 80)], "SRAM.LIG.GATE.OV.2"),
     (Bitcell2R2W, "lisd", [(46, 100, 55, 185.5)], "LISD.W.1"),
     (Bitcell2R2W, "m2", [(-20, 252, -13, 270), (13, 252, 20, 270)], "M2.A.1"),
@@ -103,11 +112,19 @@ def test_m4_tracks_fit_over_every_column(name, start):
     assert len(set(taken)) == len(taken) and all(y % 48 == 12 for y in taken)
 
 
+def test_dummy_read_bitlines_have_to_be_tied():
+    ly, top = finished(Bitcell2R1W)
+    right, y = 2 * Bitcell2R1W.ROW_END + (ROWS + 2) * Bitcell2R1W.WIDTH, Bitcell2R1W.COL_END
+    ties = [(117, y + 228, 135, y + 244), (right - 135, y + 228, right - 117, y + 244)]  # M2 from VSS to the bitlines
+    assert matches(*without(ly, top, "m2"), Bitcell2R1W)
+    assert not matches(*without(ly, top, "m2", *ties), Bitcell2R1W)
+
+
 def test_names_and_transistors_of_the_ports():
     cell = Bitcell2R2W.TYPE
     assert cell.wls == ("R0WL", "R1WL", "W0WL", "W1WL")
     assert cell.bls == ("R0BL", "R1BL", "W0BL", "W0BLB", "W1BL", "W1BLB")
-    assert len(cell.devices()) == 12 and len(Bitcell1R1W.TYPE.devices()) == 8
+    assert [len(c.TYPE.devices()) for c in (Bitcell1R1W, Bitcell2R1W, Bitcell2R2W)] == [8, 10, 12]
     assert (SINGLE.wls, SINGLE.bls, len(SINGLE.devices())) == (("WL",), ("BL", "BLB"), 6)
     low = CellType("x", (Port("R", "r", falls_on=0), Port("W", "w")))
     assert [m.g for m in low.devices() if m.s == "VSS"][-1] == "QB"
