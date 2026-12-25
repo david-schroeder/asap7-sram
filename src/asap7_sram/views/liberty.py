@@ -1,12 +1,15 @@
-"""Liberty timing and power model, with the groups, units and arcs of the FakeRAM libraries in ORFS."""
-from . import INPUTS, Macro, Table, check
+"""Liberty timing and power model, with the groups, units and arcs of the FakeRAM libraries in ORFS.
+
+Additions to those: clk has an internal_power for each kind of cycle if their energies are known, and limits for
+the time it is high and low."""
+from . import CYCLES, INPUTS, Macro, Table, check
 
 
 def text(macro: Macro) -> str:
     check(macro)
     m, t, p = macro, macro.timing, macro.power
     corner = f"{m.process.lower()}_{m.voltage:g}_{m.temperature:g}"
-    slews, loads = _list(t.slews), _list(t.loads)
+    slews, loads, late = _list(t.slews), _list(t.loads), _list(t.constraint_index)
 
     def template(kind, name, *axes):
         body = [f"variable_{i} : {var};" for i, (var, _) in enumerate(axes, 1)]
@@ -32,7 +35,7 @@ def text(macro: Macro) -> str:
             rows = t.constraint(kind, pin)
             out += _group("timing()", "related_pin : clk;", f"timing_type : {kind}_rising;",
                           *(line for edge in ("rise", "fall")
-                            for line in table(f"{edge}_constraint", "constraint_template", rows, slews, slews)))
+                            for line in table(f"{edge}_constraint", "constraint_template", rows, late, late)))
         return out
 
     def data_input(name):
@@ -45,13 +48,18 @@ def text(macro: Macro) -> str:
             extra = [f"bus_type : {m.name}_DATA;",
                      *_group("memory_write()", "address : addr_in;", 'clocked_on : "clk";')]
             conditions = (('when : "(! (we_in) )";',), ('when : "(we_in)";',))
-        return _group(group, *extra, "direction : input;", f"capacitance : {_num(p.input_cap)};",
+        return _group(group, *extra, "direction : input;", f"capacitance : {_num(p.of('input_cap', name))};",
                       *constraints(name),
                       *(line for when in conditions
-                        for line in energy("energy_template_sigslew", p.input_energy, p.input_energy, *when)))
+                        for line in energy("energy_template_sigslew", *(p.of("input_energy", name),) * 2, *when)))
 
+    kinds = CYCLES.items() if isinstance(p.cycle_energy, dict) else (("", ""),)
+    pulses = [f"min_pulse_width_{level} : {_num(v)};" for level, v in (("high", t.min_high), ("low", t.min_low)) if v]
     clk = _group("pin(clk)", "direction : input;", f"capacitance : {_num(p.clk_cap)};", "clock : true;",
-                 f"min_period : {_num(t.min_period)};", *energy("energy_template_clkslew", p.cycle_energy, 0))
+                 f"min_period : {_num(t.min_period)};", *pulses,
+                 *(line for kind, when in kinds
+                   for line in energy("energy_template_clkslew", p.of("cycle_energy", kind), 0,
+                                      *([f'when : "{when}";'] if when else []))))
     out = _group("bus(rd_out)", f"bus_type : {m.name}_DATA;", "direction : output;",
                  f"max_capacitance : {_num(t.loads[-1])};", *_group("memory_read()", "address : addr_in;"),
                  *_group("timing()", 'related_pin : "clk";', "timing_type : rising_edge;",
@@ -68,7 +76,7 @@ def text(macro: Macro) -> str:
 
     comment = "NOT A REAL MACRO, made up: " + m.made_up if m.made_up else m.note or "SRAM"
     library = _group(
-        f"library({m.name})", "technology (cmos);", "delay_model : table_lookup;", "revision : 1.0;",
+        f"library({m.name if m.made_up else f'{m.name}_{m.corner}'})", "technology (cmos);", "delay_model : table_lookup;", "revision : 1.0;",
         f'comment : "{comment}";', 'time_unit : "1ns";', 'voltage_unit : "1V";', 'current_unit : "1uA";',
         'leakage_power_unit : "1uW";', "nom_process : 1;", f"nom_temperature : {m.temperature:.3f};",
         f"nom_voltage : {_num(m.voltage)};", "capacitive_load_unit (1,pf);", 'pulling_resistance_unit : "1kohm";',
@@ -79,13 +87,13 @@ def text(macro: Macro) -> str:
         f"default_max_transition : {_num(t.slews[-1])};", f"default_operating_conditions : {corner};",
         "default_leakage_power_density : 0.0;", "slew_derate_from_library : 1.000;",
         *(f"slew_{end}_threshold_pct_{edge} : {pct};" for edge in ("fall", "rise")
-          for end, pct in (("lower", "20.000"), ("upper", "80.000"))),
+          for end, pct in (("lower", "10.000"), ("upper", "90.000"))),
         *(f"{end}_threshold_pct_{edge} : 50.000;" for end in ("input", "output") for edge in ("fall", "rise")),
         *template("lu_table_template", "mem_out_delay_template",
                   ("input_net_transition", slews), ("total_output_net_capacitance", loads)),
         *template("lu_table_template", "mem_out_slew_template", ("total_output_net_capacitance", loads)),
         *template("lu_table_template", "constraint_template",
-                  ("related_pin_transition", slews), ("constrained_pin_transition", slews)),
+                  ("related_pin_transition", late), ("constrained_pin_transition", late)),
         *template("power_lut_template", "energy_template_clkslew", ("input_transition_time", slews)),
         *template("power_lut_template", "energy_template_sigslew", ("input_transition_time", slews)),
         "library_features(report_delay_calculation);",

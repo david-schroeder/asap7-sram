@@ -1,0 +1,143 @@
+"""What the views say about the timing and power of a macro: the results of sim/characterize.py from the file that
+keeps them, with margins on top.
+
+There is one file for each macro, next to this one. It also has a fingerprint of everything that the results depend
+on, part by part: the shapes of the layout, the transistor cards, the capacitance tables, and the code that extracts
+and simulates. `views_of` refuses results with another fingerprint. Margins are not part of it, because the
+file has the results without them.
+"""
+import ast
+import hashlib
+import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import klayout.db as kdb
+
+from .. import macro_layout, tech, views
+from ..macro_layout import MacroLayout
+from ..pex import tables
+from ..sim import characterize, extracted, models
+from ..verify import lvs
+
+FOLDER = Path(__file__).parent
+JOBS = 8  # simulations at a time
+
+# --- margins ------------------------------------------------------------------------------------------------
+# Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
+# bits count, and what is searched for errs on the safe side by the step of the search. On top come
+#   * wires. The tables have nominal ones, like the libraries of the standard cells. With the slowest wires of
+#     pex.process an access takes up to UNMEASURED % longer, and setup and hold change by less than UNMEASURED ps.
+#   * the interpolation between CONSTRAINT_SLEWS, up to 1.6 ps.
+#   * what is not simulated: the drop on the supply wires, and mismatch besides that offset. This is a guess.
+DELAY = 1.08  # times the delay and slew of the outputs
+PERIOD = 1.08  # times the shortest cycle and the shortest time that clk is high or low
+CONSTRAINT = 5.0  # ps on every setup and hold time
+
+
+class Stale(Exception):
+    """There are no results that belong to this macro."""
+
+
+def views_of(built: MacroLayout, layout: kdb.Layout) -> list[views.Macro]:
+    """A description of the macro at each corner. Raises Stale without up-to-date results."""
+    path = file(built)
+    if not path.exists():
+        raise Stale(f"{built.cell.name} has not been characterized")
+    if not tables.available():
+        raise Stale(f"{tables.RULES} is missing, so nobody knows whether the results are up to date")
+    data = json.loads(path.read_text())
+    now, then = fingerprint(built, layout), data["fingerprint"]
+    changed = [part for part in now | then if now.get(part) != then.get(part)]
+    if changed:
+        raise Stale(f"{built.cell.name} was characterized with another {', '.join(changed)}")
+    return [describe(macro_layout.description(built), c, data["corners"][c.process]) for c in characterize.CORNERS]
+
+
+def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro:
+    """The macro with the results `r` of one corner, in the units of the views and with margins."""
+    def ns(ps: float) -> float:
+        return round(ps / 1000, 5)
+
+    def constraint(kind: str) -> dict[str, views.Table]:
+        return {n: tuple(tuple(ns(x + CONSTRAINT) for x in row) for row in table) for n, table in r[kind].items()}
+
+    def scaled(values: dict[str, float]) -> dict[str, float]:
+        return {k: round(v / 1000, 8) for k, v in values.items()}
+
+    caps = scaled(r["caps"])
+    timing = views.Timing(
+        slews=tuple(map(ns, characterize.SLEWS)), loads=tuple(round(x / 1000, 8) for x in characterize.LOADS),
+        clk_to_out=tuple(tuple(ns(DELAY * x) for x in row) for row in r["clk_to_out"]),
+        out_slew=tuple(ns(DELAY * x) for x in r["out_slew"]), setup=constraint("setup"), hold=constraint("hold"),
+        min_period=ns(PERIOD * r["min_period"]), constraint_slews=tuple(map(ns, characterize.CONSTRAINT_SLEWS)),
+        min_high=ns(PERIOD * r["min_high"]), min_low=ns(PERIOD * r["min_low"]))
+    power = views.Power(r["leakage"], scaled(r["cycle_energy"]), scaled(r["input_energy"]), caps.pop("clk"), caps)
+    return replace(macro, timing=timing, power=power, process=c.process, voltage=c.voltage,
+                   temperature=c.temperature, made_up=None,
+                   note=f"Simulated with extracted wires at {c.process}, {c.voltage:g} V, {c.temperature:g} C, "
+                        f"transistor models of a predictive PDK, never measured on silicon")
+
+
+def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
+    """Characterize the macro and write its file. Takes about 7 CPU hours for 64 words of 8 bits."""
+    nominal, high = (extracted.model(built, layout, level=level) for level in ("nominal", "high"))
+    prints = fingerprint(built, layout)
+    with ThreadPoolExecutor(JOBS) as pool, ThreadPoolExecutor(len(characterize.CORNERS)) as corners:
+        results = dict(zip([c.process for c in characterize.CORNERS], corners.map(
+            lambda c: characterize.measure(nominal, high, c, pool, log), characterize.CORNERS)))
+    data = {"conditions": {c.process: asdict(c) for c in characterize.CORNERS}, "fingerprint": prints,
+            "corners": results}
+    path = file(built)
+    path.write_text(_text(data) + "\n")
+    return path
+
+
+def file(built: MacroLayout) -> Path:
+    return FOLDER / f"{built.cell.name}.json"
+
+
+def _text(x, indent: int = 0) -> str:
+    """JSON with one line for each row of a table."""
+    if not isinstance(x, dict) or not x:
+        return json.dumps(x)
+    pad = " " * (indent + 1)
+    lines = ",\n".join(f"{pad}{json.dumps(k)}: {_text(v, indent + 1)}" for k, v in x.items())
+    return f"{{\n{lines}\n{' ' * indent}}}"
+
+
+# --- fingerprint --------------------------------------------------------------------------------------------
+
+_CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "sim/access.py", "sim/characterize.py",
+         "sim/constraints.py", "sim/extracted.py", "sim/ngspice.py")
+
+
+def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
+    parts = {"layout": _shapes(layout, built.cell),
+             "transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
+             "capacitance table": tables.RULES.read_text()}
+    parts |= {name: _code((FOLDER.parent / name).read_text()) for name in _CODE}
+    return {part: _digest(text) for part, text in parts.items()}
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _shapes(layout: kdb.Layout, top: kdb.Cell) -> str:
+    """All polygons of each layer, merged and sorted, whatever the hierarchy."""
+    copy, cell = lvs.flat_copy(layout, top)
+    regions = {name: kdb.Region(cell.shapes(copy.layer(*layer))).merged() for name, layer in tech.LAYERS.items()}
+    return "\n".join(f"{name} " + " ".join(sorted(map(str, region.each()))) for name, region in regions.items())
+
+
+def _code(text: str) -> str:
+    """Python without comments and docstrings, which change nothing."""
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)):
+            node.body = node.body[1:]
+    return ast.dump(tree)

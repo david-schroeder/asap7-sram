@@ -8,6 +8,7 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 - `.venv/bin/asram block precharge --units 8` does the same for a block next to the array
 - `.venv/bin/asram datapath --rows 16 --cols 32` does the same for an array with all its circuits
 - `.venv/bin/asram macro` builds the finished 64 x 8 macro with its views and runs DRC and LVS (needs OpenROAD)
+- `.venv/bin/asram characterize` simulates the timing and power in the macro's views, @HOURS@
 - The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions
@@ -28,6 +29,9 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
   (inside the SRAM marker) or `tests/test_deck_logic.py` (outside it).
 - DRC runs flat. In KLayout's deep mode, markers come back in leaf-cell coordinates.
 - `PENDING_RULES` in `cli.py` lists rules that are knowingly open. Do not add to it to make a test pass.
+
+- The results in `characterized/` belong to one layout. After a change of the macro, of `pex/` or of the files in `sim/`
+  that `characterized/__init__.py` lists, `tests/test_characterized.py` fails until `asram characterize` has run.
 
 ## Commits
 - Never add a `Co-Authored-By` line for Claude, or a Claude session link, to a commit message.

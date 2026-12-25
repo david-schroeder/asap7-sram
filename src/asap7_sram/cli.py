@@ -3,7 +3,7 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, macro, macro_layout, pex, render, tech, views
+from . import array, characterized, config, geom, macro, macro_layout, pex, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .pex import spice
@@ -95,10 +95,23 @@ def cmd_macro(args) -> int:
     print(f"{built.cell.name}: {built.plan.width / 1000:.3f} x {built.plan.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
     wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
-    described = macro_layout.description(built)
+    try:
+        described = characterized.views_of(built, ly)
+        about = "timing and power are simulated, see characterized/"
+    except characterized.Stale as stale:
+        described = [macro_layout.description(built)]
+        about = f"the views are not for use: {described[0].made_up} is made up, because {stale}"
     print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
-    print(f"  the views are not for use: {described.made_up} is made up")
+    print(f"  {about}")
     return _check(gds, ly, built.cell, *macro_layout.reference(built, cell))
+
+
+def cmd_characterize(args) -> int:
+    ly = geom.new_layout()
+    built = macro_layout.build(ly, BITCELLS[args.cell], args.rows, args.cols)
+    path = characterized.run(built, ly, lambda text: print(f"  {text}", flush=True))
+    print(f"wrote {path}. `asram macro` uses it from now on")
+    return 0
 
 
 def cmd_margins(args) -> int:
@@ -195,6 +208,7 @@ def main(argv=None) -> int:
                            ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
                            ("datapath", cmd_datapath, "build an array with all its circuits, then run DRC and LVS"),
                            ("macro", cmd_macro, "build a macro with control logic and pins, then run DRC and LVS"),
+                           ("characterize", cmd_characterize, "simulate timing and power of a macro (hours)"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("path", cmd_path, "simulate a read and a write through all circuits"),
                            ("extract", cmd_extract, "extract wire and contact resistance and capacitance"),
@@ -217,7 +231,7 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=6)
         if fn is cmd_array:
             p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
-        if fn in (cmd_path, cmd_datapath, cmd_macro):
+        if fn in (cmd_path, cmd_datapath, cmd_macro, cmd_characterize):
             p.add_argument("--rows", type=int, default=16)
             p.add_argument("--cols", type=int, default=32)
         if fn is cmd_datapath:

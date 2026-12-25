@@ -4,8 +4,9 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
-is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 293 ps from clock to output
-at TT and 0.7 V. The timing and power in its views are still made up and marked so. Do not use it in a design.
+is clean and matches its netlist. The timing and power in its views come from simulations of the extracted layout, and
+a small design with four of the macros goes through OpenROAD-flow-scripts (ORFS) from synthesis to final timing.
+Nothing has been measured on silicon, and the PDK is a predictive one that nobody can manufacture.
 
 | | |
 |---|---|
@@ -14,8 +15,7 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
 | Write mask | optional, one bit of it per bit of data; makes the circuits 54 nm wider |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm |
-| Clock to output | 293 ps at TT, 348 ps at SS, 252 ps at FF, 0.7 V |
-| Shortest cycle | 395 ps at TT, 470 ps at SS, 340 ps at FF, 0.7 V |
+@TIMING@
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
@@ -38,6 +38,7 @@ asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro      # the finished 64 × 8 macro with its views, run DRC and LVS (needs OpenROAD)
+asram characterize   # simulate the macro's timing and power again, @HOURS@
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram extract datapath   # wire and contact resistance and capacitance of a layout
@@ -48,6 +49,31 @@ pytest
 Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPENVAF`. Set `ORFS` to an
 OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 
+## Timing and power
+
+`asram macro` takes them from `src/asap7_sram/characterized/`. That file belongs to one layout, one set of models and
+one version of the simulation code. If any of them changes, `asram macro` says so and writes views with made-up
+numbers, whose names start with `MADE_UP_`, until `asram characterize` has run again.
+
+| | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
+|---|---|---|---|---|
+@TABLE@
+
+The times contain the margins at the top of `characterized/__init__.py`, which cover the slowest wires that the PDK
+can be read to have. Outputs drive 5.76 fF and all slews are 20 ps.
+
+## In OpenROAD-flow-scripts
+
+`asram macro` writes LEF, GDS, Verilog and one Liberty file for each corner of the ASAP7 platform. Pins and behaviour
+are those of a FakeRAM macro. `examples/orfs` is a design with four macros:
+
+```
+make -C $ORFS/flow DESIGN_CONFIG=$PWD/examples/orfs/config.mk WORK_HOME=$PWD/build/orfs
+```
+
+`CORNER=TC` or `WC` picks another corner than the platform's default BC, which is FF, and `CLOCK_PERIOD_PS` another
+period. @ORFS@
+
 ## Roadmap
 
 1. ~~Scaffold and 1-1-1 bitcell~~
@@ -55,8 +81,7 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 3. ~~Array with dummy, edge and well-tap cells~~
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
 5. ~~First macro: 64 × 8, 4:1 column mux~~
-6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, real timing
-   and power numbers are missing)
+6. ~~LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts~~
 7. Larger and faster macros: words split over several arrays, control logic for 128 rows and for write masks (the
    arrays and their circuits exist), other column muxes, and one read plus one write per cycle
 
@@ -75,7 +100,8 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
   lengths in the 64 × 8 macro with the values of an average wire.
-- The sense amplifier's 30 mV offset in the simulations is an assumption.
+- The sense amplifier's 30 mV offset in the simulations is an assumption. So is the rest of the margin for mismatch
+  and for the drop on the supply wires, which are ideal in all simulations.
 
 ## Licence
 

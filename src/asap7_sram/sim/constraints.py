@@ -1,0 +1,162 @@
+"""Setup and hold times of a finished macro, found by moving one edge of an input towards the clock until the macro
+does something else.
+
+Only the standard cells and wordline drivers that can influence what is watched are simulated, with the extracted
+wires between them. All other transistors on their nets stay as loads, with both ends at a supply.
+
+An input changes once per cycle, `x` before (setup) or after (hold) the rising edge of clk, and to the other value
+every time. A cycle passes if everything that the input controls does the same as in a cycle where `x` is large: the
+same edges at half the supply, none more than LATE later or earlier, and no line that should stay closed gets more
+than access.THRESHOLD of gate drive. What is watched
+  * addr_in: all wordlines and the select lines of the read mux
+  * ce_in: the same, and the latch ACT that starts an access. Its other value must start nothing
+  * we_in, wd_in: the output of their register, and for wd_in the inverter after it
+The cycles of a run go from safe to risky, and only those before the first that fails count. So it does not matter
+that a failure can confuse the cycles after it.
+"""
+import math
+from collections import defaultdict
+from dataclasses import dataclass, replace
+
+from ..circuits import MUX
+from ..pex.extract import GROUND, SUPPLIES, Device
+from ..pex.reduce import Network, eliminate, join
+from . import access, extracted
+from .extracted import FULL, TAU, VDD, Model
+
+LATE = 3.0  # ps
+STEP = 2.0  # ps, how finely a time is searched for
+POINTS = 2  # times tried in one simulation, each for a rising and a falling input. A simulation with n of them takes
+# 2 (n + 1) cycles and makes the gap n + 1 times smaller, and that is fastest with 2
+GROUPS = (("we_in", "wd_in"), ("addr_in",), ("ce_in",))  # tested together. Without ce_in the address does nothing
+SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
+
+
+@dataclass(frozen=True)
+class Front:
+    """What of a macro is needed to test its inputs."""
+    network: Network
+    pins: dict[str, tuple[str, ...]]
+    watched: dict[str, tuple[str, ...]]  # input -> nodes
+    start: dict[str, float]
+
+
+def front(m: Model, names: tuple[str, ...]) -> Front:
+    """For the inputs in `names`."""
+    wordlines = tuple(m.nodes[f"wl{r}_0"] for r in range(m.rows))
+    address = wordlines + tuple(m.nodes[f"YB{c}_0"] for c in range(MUX))
+
+    def gate(net: str) -> str:
+        return next(d.g for d in m.network.devices if m.of[d.g] == net)
+
+    watched = {"addr_in": address, "ce_in": (*address, gate(m.hidden["ctl_act"])),
+               "we_in": (gate(m.hidden["ctl_wen"]),), "wd_in": tuple(m.nodes[f"D{b}"] for b in range(m.bits))}
+    watched = {n: watched[n] for n in names}
+    pins = {"addr_in": tuple(f"addr_in[{i}]" for i in range((m.words - 1).bit_length())), "ce_in": ("ce_in",),
+            "we_in": ("we_in",), "wd_in": tuple(f"wd_in[{b}]" for b in range(m.bits))}
+
+    logic, others = [d for d in m.network.devices if d.name in m.logic], []
+    needed = _cone(logic, m.of, {m.of[n] for group in watched.values() for n in group})
+    devices, loads = [], defaultdict(list)
+    for d in m.network.devices:
+        if d.name in m.logic and {m.of[d.d], m.of[d.s]} & needed:
+            devices.append(d)
+        else:
+            others.append(d)
+    alive = {m.of[n] for d in devices for n in (d.d, d.g, d.s)}
+    for d in others:
+        if m.of[d.g] in alive and d.g not in m.network.fixed:
+            loads[d.g, d.model].append(d)
+    for (_, model), group in loads.items():
+        rest = VDD if model[0] == "p" else GROUND
+        devices.append(replace(group[0], d=rest, s=rest, nfin=sum(d.nfin for d in group)))
+    net = replace(m.network, devices=devices)
+    alive |= {p for group in pins.values() for p in group}
+    dead = {n: GROUND for n in {*net.g, *net.c} - net.fixed if m.of[n] not in alive}
+    net = join(net, dead)
+    eliminate(net, TAU, [n for group in (*watched.values(), *pins.values(), ("clk",)) for n in group])
+    nodes = {n for d in net.devices for n in (d.d, d.g, d.s)}
+    return Front(net, pins, watched, {n: v for n, v in m.start.items() if n in nodes})
+
+
+def _cone(devices: list[Device], of: dict[str, str], nets: set[str]) -> set[str]:
+    """All nets that can influence `nets`: those behind a transistor with one end on them, and on its gate."""
+    ends = defaultdict(list)
+    for d in devices:
+        for n in (d.d, d.s):
+            ends[of[n]].append(d)
+    found, todo = set(), list(nets)
+    while todo:
+        net = todo.pop()
+        if net not in found and net not in (*SUPPLIES, VDD, GROUND):
+            found.add(net)
+            todo += [of[n] for d in ends[net] for n in (d.d, d.g, d.s)]
+    return found
+
+
+def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd: float, temperature: float,
+         clk_slew: float, slew: float, cycle: float) -> dict[str, list[bool]]:
+    """Whether each of the offsets works, for the inputs that are given. The first must be a safe one."""
+    count = 2 * len(next(iter(offsets.values())))
+    first = extracted.START + 1.25 * max(clk_slew, slew) + max(x for xs in offsets.values() for x in xs)
+    clock = access._clock(count, cycle, 0.5, clk_slew / FULL, first)
+    stop = first + count * cycle
+    lines = [f"vdd {VDD} 0 {vdd}", *f.network.spice(),
+             *(f".ic v({n})={vdd * v:g}" for n, v in f.start.items()),
+             extracted.source("clk", clock, vdd)]
+    for name, pins in f.pins.items():
+        level = int(kind == "hold")  # what the first cycle shall not, or shall, take
+        points = [(0.0, level)]
+        if name not in offsets:
+            points = [(0.0, int(name == "ce_in"))]  # an access in every cycle
+        for i in range(count if name in offsets else 0):
+            x = offsets[name][i // 2]
+            t = first + i * cycle + (x if kind == "hold" else -x)
+            points += [(t - slew / FULL / 2, level), (t + slew / FULL / 2, 1 - level)]
+            level = 1 - level
+        lines += [extracted.source(pin, points, vdd) for pin in pins]
+    nodes = {n for name in offsets for n in f.watched[name]}
+    w = extracted.transient(lines, {n: f"v({n})" for n in nodes}, stop, corner, temperature)
+
+    def events(node: str, i: int) -> list[tuple[bool, float]]:
+        edge = first + i * cycle
+        span = edge - SETTLE, min(edge + cycle - SETTLE, stop)
+        return sorted(((rising, t - edge) for rising in (True, False)
+                       for t in w.crossings(node, vdd / 2, rising, *span)), key=lambda e: e[1])
+
+    def same(node: str, i: int) -> bool:
+        want, got = events(node, i % 2), events(node, i)
+        if not want:
+            a, b = w.index(first + i * cycle - SETTLE), w.index(first + (i + 1) * cycle - SETTLE)
+            piece = w.v[node][a:b]
+            return not got and max(piece) - piece[0] < access.THRESHOLD > piece[0] - min(piece)
+        return len(want) == len(got) and all(a[0] == b[0] and abs(a[1] - b[1]) <= LATE for a, b in zip(want, got))
+
+    for name in offsets:
+        if not any(events(n, i) for n in f.watched[name] for i in (0, 1)):
+            raise RuntimeError(f"nothing happens after {name}, so its times cannot be found")
+    return {name: [all(same(n, i) for n in f.watched[name] for i in (2 * k, 2 * k + 1)) for k in range(count // 2)]
+            for name in offsets}
+
+
+def search(m: Model, names: tuple[str, ...], kind: str, corner: str, vdd: float, temperature: float, clk_slew: float,
+           slew: float, cycle: float) -> dict[str, float]:
+    """The setup or hold time in ps of the inputs in one of GROUPS, the worse of a rising and a falling one, and up to
+    STEP too long. Slews are 10 to 90 %, and `cycle` has to be long enough for an access after a slow edge."""
+    f, reach = front(m, names), max(clk_slew, slew)
+    safe, risky = 100 + 0.7 * reach, -50 - 0.6 * reach
+    good, bad = dict.fromkeys(names, safe), dict.fromkeys(names, risky)
+    while (gap := max(good[n] - bad[n] for n in names)) > STEP:
+        points = min(POINTS, math.ceil(gap / STEP) - 1)
+        tried = {n: [good[n] - (good[n] - bad[n]) * k / (points + 1) for k in range(1, points + 1)] for n in names}
+        works = _run(f, kind, {n: [safe, *xs] for n, xs in tried.items()}, corner, vdd, temperature, clk_slew, slew,
+                     cycle)
+        for n in names:
+            fails = [*works[n], False].index(False)
+            if fails == 0:
+                raise RuntimeError(f"{n} does not work with a {kind} time of {safe} ps")
+            xs = [good[n], *tried[n], bad[n]]
+            good[n], bad[n] = xs[fails - 1], xs[fails]
+    if any(bad[n] == risky for n in names):
+        raise RuntimeError(f"an input still works with a {kind} time of {risky} ps")
+    return good
