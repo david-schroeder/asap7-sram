@@ -220,6 +220,31 @@ def test_a_different_net_is_noticed(tile, monkeypatch):
 
 # --- against xACT and in ngspice ------------------------------------------------------
 
+def test_source_and_drain_on_either_side(monkeypatch):
+    """LVS puts the source on either side. In a stack of transistors the inner nets are only known once the outer
+    ones are, whichever transistor comes first and however it is turned."""
+    ly = geom.new_layout()
+    top = load_block("wl_driver").build(ly, 4, (2, 2))
+    extractor = pex.extract.__globals__["_Extractor"]
+    find = extractor._devices
+
+    def nets(change):
+        def devices(self):
+            find(self)
+            self.devices = change(self.devices)
+        monkeypatch.setattr(extractor, "_devices", devices)
+        e = pex.extract(ly, top)
+        return sorted((d.name, e.net[d.d], e.net[d.g], e.net[d.s]) for d in e.devices)
+
+    def turned(devices, every):
+        return [(ch, x, y, c, g, a) if i % every == 0 else (ch, x, y, a, g, c)
+                for i, (ch, x, y, a, g, c) in enumerate(devices)]
+
+    first = nets(list)
+    for every in (1, 2, 3):
+        assert nets(lambda d: turned(d, every)) == nets(lambda d: turned(d, every)[::-1]) == first
+
+
 @needs_pdk
 def test_standard_cells_against_xact():
     """Net totals of cells that were not used to fit process.py."""
