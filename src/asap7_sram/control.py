@@ -268,7 +268,7 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     start = chain("wl", "wlen", timing.wordline)
     for line, dec in zip(xa, _decode(n, "dec", low, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})):
         n.add("AND2x2", line, start, dec)
-    _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})
+    _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2", 4: "AND4x1"})
 
     n.part = "columns"
     n.add("BUFx12f", "PCHB", "busy")

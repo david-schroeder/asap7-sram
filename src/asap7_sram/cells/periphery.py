@@ -14,7 +14,8 @@ Frames, in nm. The first row or column starts at 0, the same as in the bitcell, 
   * DEPTH is a multiple of 54 for column blocks, with gates centred on 27 + 54 k, and a multiple of 27 for
     row blocks, with fins centred on 27 k. Both match the array's grids.
 
-Column blocks in order from the array: precharge, write_mux, read_mux, sense_amp, write_driver.
+Column blocks in order from the array: precharge, write_mux, read_mux, sense_amp, and write_driver or
+masked_write_driver.
   * M2 supply rails cross every block from edge to edge, 18 wide: VSS at y = 216 k, VDD at 108 + 216 k.
   * Bitlines enter precharge on M2 at the bitcell's positions, 54 and 162. It moves them to BL_TRACKS, 18 nm
     closer to VSS, where they stay until they end in read_mux, the last block that needs them.

@@ -16,12 +16,14 @@ class BitBlock(Block):
     the first and above the last.
 
     Every bit has NMOS at the bottom and top and one well in the middle, from y = WELL to BIT - WELL. The
-    well stays 54 nm away from the left and right edges. A column at the right holds the taps.
+    well stays 54 nm away from the right edge, and from the left one too unless a block says otherwise. A column at
+    the right holds the taps.
     """
 
     SIDE = "column"
     PER = MUX
     WELL: float
+    WELL_LEFT: float = 54
     TAP: float  # x of the tap column's centre
     M3: dict[str, tuple[float, ...]]  # lines that run the full length of the block, 18 wide
     WIDE: dict[str, float] = {}  # those that are 36 wide. They are driven through M1 at this x, over their gates
@@ -90,7 +92,7 @@ class BitBlock(Block):
             c.rect("pselect", split, y0, cls.DEPTH, y1)
             return
         lo, hi = cls.WELL, BIT - cls.WELL
-        c.rect("well", 54, lo, cls.TAP + 54, hi)
+        c.rect("well", cls.WELL_LEFT, lo, cls.TAP + 54, hi)
         c.rect("pselect", 0, lo, split, hi)
         c.rect("nselect", split, lo, cls.DEPTH, hi)
         for a, b in ((0, lo), (hi, BIT)):

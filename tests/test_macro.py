@@ -15,19 +15,30 @@ def built():
     return ly, macro.datapath(ly, CELL, ROWS, COLS), macro.reference(CELL, ROWS, COLS)
 
 
+sizes = pytest.mark.parametrize("rows,cols,masked", [(4, 4, False), (16, 8, False), (16, 8, True), (32, 8, False),
+                                                     (64, 4, False), (128, 4, True)])
+
+
 @needs_klayout
-@pytest.mark.parametrize("rows,cols", [(4, 4), (16, 8), (32, 8)])
-def test_datapath_is_drc_clean(rows, cols, tmp_path):
+@sizes
+def test_datapath_is_drc_clean(rows, cols, masked, tmp_path):
     ly = geom.new_layout()
-    markers = drc.run(geom.write_gds(ly, macro.datapath(ly, CELL, rows, cols), tmp_path / "x.gds"))
+    markers = drc.run(geom.write_gds(ly, macro.datapath(ly, CELL, rows, cols, masked), tmp_path / "x.gds"))
     assert not markers, drc.summary(markers)
 
 
-@pytest.mark.parametrize("rows,cols", [(4, 4), (16, 8), (32, 8)])
-def test_datapath_matches(rows, cols):
+@sizes
+def test_datapath_matches(rows, cols, masked):
     ly = geom.new_layout()
-    res = lvs.check(ly, macro.datapath(ly, CELL, rows, cols), *macro.reference(CELL, rows, cols))
+    res = lvs.check(ly, macro.datapath(ly, CELL, rows, cols, masked), *macro.reference(CELL, rows, cols, masked))
     assert res.match, res.log[:20]
+
+
+def test_write_mask_is_not_optional_for_lvs():
+    ly = geom.new_layout()
+    top = macro.datapath(ly, CELL, 4, 4, True)
+    assert lvs.check(ly, top, *macro.reference(CELL, 4, 4, True)).match
+    assert not lvs.check(ly, top, *macro.reference(CELL, 4, 4)).match
 
 
 def test_undamaged_copy_matches(built):
@@ -61,7 +72,7 @@ def test_swapped_address_lines_fail_lvs(built):
     assert not lvs.check(ly, top, wrong, pins).match
 
 
-@pytest.mark.parametrize("rows,cols", [(12, 8), (128, 8), (2, 8), (16, 6), (16, 0)])
+@pytest.mark.parametrize("rows,cols", [(12, 8), (256, 8), (2, 8), (16, 6), (16, 0)])
 def test_impossible_sizes_are_rejected(rows, cols):
     with pytest.raises(ValueError):
         macro.datapath(geom.new_layout(), CELL, rows, cols)

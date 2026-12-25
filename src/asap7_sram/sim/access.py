@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from itertools import product
 
 from .. import control, macro
+from ..cells.wl_driver import LongWlDriver, driver
 from ..circuits import MUX, SENSE_AMP
 from ..pex.process import per_um, process
 from ..pex.values import values
@@ -187,6 +188,9 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
     for p in outputs:
         d.routed(f"c_{p}", p, _um(p, wires))
         kind = p.rstrip("0123456789").lower()
+        if kind == "xa" and driver(rows) is LongWlDriver:
+            d.ladder(p, p, rows, v["xa_m4_ohm"], v["xa_m4"])
+            continue
         d.add(f"cend{p} {p} 0 {v[f'{kind}_end']}f")
         if kind in ("xa", "xb"):
             d.ladder(p, p, rows, v["bl_ohm"], v[kind])
@@ -203,7 +207,9 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
         near = rows - 1 - r
         xa, xb = f"XA{r % a}_{near}", f"XB{r // a}_{near}"
         d.x("wl_driver", xa, xb, f"wl{r}")
-        d.add(f"cxa{r} {xa} 0 {v['xa_load']}f", f"cxb{r} {xb} 0 {v['xb_load']}f")
+        if driver(rows) is not LongWlDriver:
+            d.add(f"cxa{r} {xa} 0 {v['xa_load']}f")
+        d.add(f"cxb{r} {xb} 0 {v['xb_load']}f")
         if r in real:
             d.wire(f"wl{r}", f"wl{r}_in", v["wl_lead_ohm"], v["wl_end"] + 2 * v["wl"])  # with both dummy cells
             d.ladder(f"wl{r}_in", f"wl{r}", n_bits, MUX * v["wl_ohm"], MUX * wordline)
