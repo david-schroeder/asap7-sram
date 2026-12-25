@@ -20,7 +20,8 @@ from ..control import Timing
 from ..pex.process import per_um, process
 from ..pex.wires import LENGTHS
 from . import access, ngspice
-from .access import HOLD, KEPT, ROUTED, SETUP, SLEW, START, TAIL, Op
+from .access import ROUTED
+from .cycles import HOLD, KEPT, RD_LOAD, SETUP, SLEW, START, TAIL, THRESHOLD, Op, Waves, wave
 
 SECTIONS = 3  # of the wire model per array that a line passes
 CLK_WIDTH = 312  # nm
@@ -50,7 +51,7 @@ class Result:
 
     @property
     def ok(self) -> bool:
-        return self.kept and self.stray < access.THRESHOLD and all(c.ok for c in self.cycles)
+        return self.kept and self.stray < THRESHOLD and all(c.ok for c in self.cycles)
 
 
 def _bank_circuit(d: access._Deck, bank: Bank, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
@@ -158,7 +159,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
             for b in range(n_bits):
                 d.x("bit_slice", "vss", "vss", f"unused{b}", "vdd", "vdd", "vdd",
                     *(f"{p}{b}_end" for p in bank.ending()), f"rd{b}")
-                d.add(f"crd{b} rd{b} 0 {access.RD_LOAD}f")
+                d.add(f"crd{b} rd{b} 0 {RD_LOAD}f")
         for b in range(n_bits if not bank.last else 0):
             node = f"line{k}{b}"
             if k not in full:
@@ -175,7 +176,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
               **{f"addr{i}": lambda op, i=i: op.addr >> i & 1 for i in range(address_bits)},
               **{f"wd{b}": lambda op, b=b: op.data >> b & 1 for b in bits}}
     for name, value in values.items():
-        d.source(name, access._wave(ops, value, cycle, setup, hold))
+        d.source(name, wave(ops, value, cycle, setup, hold))
 
     wordlines = {k: [f"xbank{k}.wl{r}_{bits[0]}" for r in real] for k in full}
     cells = [f"xbank{k}.{q}{r}_{b}_{c}" for k in full for r in real for b in bits for c in range(MUX)
@@ -183,7 +184,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
     nodes = [*(f"rd{b}" for b in bits), *(n for names in wordlines.values() for n in names), *cells]
     res = ngspice.run("\n".join(_without_repeats(d.lines)), {"tran": (f"tran 1p {stop}p", [f"v({n})" for n in nodes])},
                       corner, timeout=1500)["tran"]
-    w = access._Waves(res, nodes)
+    w = Waves(res, nodes)
     if w.t[-1] < stop - 1:
         raise RuntimeError(f"the simulation stopped at {w.t[-1]:.0f} ps of {stop:.0f} ps")
 
@@ -250,14 +251,14 @@ def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, co
     ops = [Op(addr=(bank if k is None else k) << upper[0], ce=k is not None) for k in order]
     stop = START + len(ops) * cycle
     d.source("clk", _clock(len(ops), cycle))
-    d.source("ce", access._wave(ops, lambda op: int(op.ce), cycle, setup, hold))
+    d.source("ce", wave(ops, lambda op: int(op.ce), cycle, setup, hold))
     d.source("we", [(0.0, 0.0)])
     for i in range(sum(p.startswith("addr") for p in inputs)):
-        d.source(f"addr{i}", access._wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
+        d.source(f"addr{i}", wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
     act, off = "xcontrol.act", "off"
     res = ngspice.run("\n".join(d.lines), {"tran": (f"tran 1p {stop}p", [f"v({n})" for n in (act, off)])}, corner,
                       timeout=600)["tran"]
-    w = access._Waves(res, [act, off])
+    w = Waves(res, [act, off])
 
     starts, shown, alone, last = [], True, True, None
     for i, k in enumerate(order):
@@ -266,7 +267,7 @@ def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, co
         if k == bank:
             starts += [t - edge for t in w.crossings(act, vdd / 2, True, edge, edge + cycle / 2)[:1]] or [None]
         else:
-            alone &= max(w.v[act][w.index(edge):w.index(edge + cycle - 1) + 1]) < access.THRESHOLD
+            alone &= max(w.v[act][w.index(edge):w.index(edge + cycle - 1) + 1]) < THRESHOLD
         v = w.at(off, edge + cycle - setup)
         shown &= v < 0.1 * vdd if last == bank else v > 0.9 * vdd
     return Selected(None if None in starts else max(starts), shown, alone)

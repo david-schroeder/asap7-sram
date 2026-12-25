@@ -10,7 +10,7 @@ from asap7_sram import characterized, geom, macro_layout, views
 from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
-from asap7_sram.sim import access, characterize, constraints, extracted
+from asap7_sram.sim import characterize, constraints, cycles, extracted
 from asap7_sram.sim.characterize import CONSTRAINT_SLEWS, CORNERS, LOAD, SLEWS
 
 pytestmark = [needs_pdk, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
@@ -59,8 +59,8 @@ def test_stale_results_are_refused(macro, tmp_path, monkeypatch):
     monkeypatch.setattr(characterized, "file", lambda _: path)
     with pytest.raises(characterized.Stale, match="has not been characterized"):
         characterized.views_of(built, ly)
-    path.write_text(json.dumps({"fingerprint": prints | {"layout": "", "sim/access.py": ""}, "corners": {}}))
-    with pytest.raises(characterized.Stale, match="another layout, sim/access.py$"):
+    path.write_text(json.dumps({"fingerprint": prints | {"layout": "", "sim/cycles.py": ""}, "corners": {}}))
+    with pytest.raises(characterized.Stale, match="another layout, sim/cycles.py$"):
         characterized.views_of(built, ly)
 
 
@@ -75,10 +75,10 @@ def test_views_have_no_made_up_numbers(macro, described, tmp_path):
 def test_short_inputs_turn_back_before_the_supply(setup, hold, top):
     """With slow edges an input can be right for less time than an edge takes. It still passes half the supply at the
     times that are asked for."""
-    points = access._wave([access.Op(0)] * 3, lambda op: 1, 700, setup, hold, slew=100, first=400)
+    points = cycles.wave([cycles.Op(0)] * 3, lambda op: 1, 700, setup, hold, slew=100, first=400)
     times, levels = zip(*points)
     assert list(times) == sorted(times) and max(levels) == pytest.approx(top)
-    w = access._Waves([[t * 1e-12, v] for t, v in points], ["in"])
+    w = cycles.Waves([[t * 1e-12, v] for t, v in points], ["in"])
     for rising, x in ((True, -setup), (False, hold)):
         assert w.crossings("in", 0.5, rising, 0, 3000) == pytest.approx([400 + 700 * i + x for i in range(3)])
 
@@ -129,7 +129,7 @@ def test_macro_works_with_the_times_in_the_views(macro, described):
     models = {level: extracted.model(built, ly, level=level) for level in ("nominal", "high")}
     ops, memory = characterize._sequence(models["nominal"])
 
-    def run(process: str, level: str, less: str) -> tuple[access.Result, float]:
+    def run(process: str, level: str, less: str) -> tuple[cycles.Result, float]:
         c, t = next(c for c in CORNERS if c.process == process), described[process].timing
         times = {kind: {n: 1000 * t.constraint(kind, n)[AT][AT] - (characterized.CONSTRAINT + 15) * (less == kind)
                         for n in INPUTS} for kind in ("setup", "hold")}

@@ -12,8 +12,8 @@ from asap7_sram import control
 from asap7_sram.control import Timing
 from asap7_sram.macro import predecode
 from asap7_sram.pex.wires import LENGTHS_64
-from asap7_sram.sim import access, models
-from asap7_sram.sim.access import Op
+from asap7_sram.sim import access, cycles, models
+from asap7_sram.sim.cycles import Op
 
 ROWS = (4, 8, 16, 32, 64, 128)
 CYCLE = {"TT": 395, "SS": 470, "FF": 340}  # ps, the shortest that work, in steps of 5 ps
@@ -270,7 +270,7 @@ def inputs():
 each = pytest.mark.parametrize("corner", CYCLE)
 
 
-def comfortable(r: access.Result) -> bool:
+def comfortable(r: cycles.Result) -> bool:
     return r.ok and min(c.split for c in r.cycles if c.split is not None) > 100 and min(r.margins.values()) > 5
 
 

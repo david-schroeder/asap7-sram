@@ -7,6 +7,7 @@ amplifiers, and the code that extracts and simulates. `views_of` refuses results
 file has the results without them.
 """
 import ast
+import hashlib
 import json
 import threading
 from collections.abc import Callable
@@ -22,7 +23,7 @@ from ..pex import tables
 from ..sim import characterize, extracted, models
 from ..sim.path import OFFSET
 from ..verify import lvs
-from .jobs import Jobs, digest
+from .jobs import Jobs
 
 FOLDER = Path(__file__).parent
 JOBS = 6  # simulations at a time, each with up to 90 MB of memory, and 550 MB for the rest
@@ -86,14 +87,12 @@ def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro
 
 
 def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
-    """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. If this is
-    interrupted, the next call goes on from there."""
+    """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. Finished
+    simulations are kept, see sim/ngspice.py. So a second call after an interruption, or after a change of the code that
+    leaves the circuits as they were, takes minutes."""
     models_ = [extracted.model(built, layout, level=level) for level in ("nominal", "high")]
     prints = fingerprint(built, layout)
-    # The circuits follow from the fingerprint. But if that ever misses something, kept results must not be mixed
-    circuits = ["\n".join(extracted.deck(m, 1, dict.fromkeys(range(m.words), 0))) for m in models_]
-    kept = digest(json.dumps([prints, *circuits]))
-    jobs = Jobs(config.BUILD / "characterize" / f"{built.cell.name}_{kept}", JOBS, log)
+    jobs = Jobs(JOBS, log)
     path, results, writing = file(built), {}, threading.Lock()
     order = sorted(characterize.CORNERS, key=lambda c: c.process != "TT")
 
@@ -133,8 +132,8 @@ def _text(x, indent: int = 0) -> str:
 
 # --- fingerprint --------------------------------------------------------------------------------------------
 
-_CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "sim/access.py", "sim/characterize.py",
-         "sim/constraints.py", "sim/extracted.py", "sim/ngspice.py")
+_CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "sim/characterize.py",
+         "sim/constraints.py", "sim/cycles.py", "sim/extracted.py", "sim/ngspice.py")
 
 
 def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
@@ -143,6 +142,10 @@ def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
              "capacitance table": tables.RULES.read_text(), "sense amplifier offset": str(OFFSET)}
     parts |= {name: _code((FOLDER.parent / name).read_text()) for name in _CODE}
     return {part: digest(text) for part, text in parts.items()}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def _shapes(layout: kdb.Layout, top: kdb.Cell) -> str:

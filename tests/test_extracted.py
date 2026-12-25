@@ -14,8 +14,8 @@ from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
 from asap7_sram.pex.extract import GROUND, Device
 from asap7_sram.pex.reduce import Network, drop_small_caps, eliminate, merge_fingers
-from asap7_sram.sim import access, extracted
-from asap7_sram.sim.access import Op
+from asap7_sram.sim import access, cycles, extracted
+from asap7_sram.sim.cycles import Op
 
 TOLERANCE = 0.03  # between the delays of both simulations. With eight bits they are less than 1 % apart
 CYCLE = 400
@@ -91,7 +91,7 @@ def build(timing: Timing = Timing()):
     return ly, macro_layout.build(ly, BITCELLS["111"], 16, 8, timing)
 
 
-def simulate(m: extracted.Model, **settings) -> access.Result:
+def simulate(m: extracted.Model, **settings) -> cycles.Result:
     return extracted.simulate(m, OPS, **{"cycle": CYCLE, "memory": dict(MEMORY)} | settings)
 
 
@@ -121,7 +121,7 @@ class TestAccess:
     def test_a_cut_wire_is_noticed(self, macro, result):
         ly, built, _ = macro
 
-        def cut(net: str | None) -> access.Result:
+        def cut(net: str | None) -> cycles.Result:
             via = [rect for layer, rect in built.routes[net].shapes if layer == "v1"][:1] if net else []
             return simulate(extracted.model(built, *without(ly, built.cell, "v1", *via)))
 

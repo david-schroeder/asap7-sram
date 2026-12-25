@@ -18,9 +18,7 @@ What is not
     besides the offset.
   * Wires of nets that the first macro does not have. They are guesses, see _um.
 """
-import bisect
 from collections import Counter
-from dataclasses import dataclass
 from itertools import product
 
 from .. import control, macro
@@ -30,6 +28,7 @@ from ..pex.process import per_um, process
 from ..pex.values import values
 from ..pex.wires import LENGTHS
 from . import ngspice, path
+from .cycles import HOLD, RD_LOAD, SETUP, SLEW, START, TAIL, THRESHOLD, Op, Result, Waves, clock, judge, probes, wave
 
 # fF per um by level: an average signal wire in the ASAP7 platform of OpenROAD-flow-scripts (setRC.tcl), times
 # what process.py makes of the same capacitance tables. An extraction of the first macro gives 0.08 to 0.13
@@ -37,62 +36,6 @@ ROUTED = {"low": 0.121, "nominal": 0.139, "high": 0.173}
 JOINT = {"low": 40.0, "nominal": 120.0, "high": 250.0}  # ohm of the vias and contacts at each end of a wire
 LOCAL = 1.0  # um, a wire of the control logic that the first macro does not have
 BIT = MUX * 0.216  # um, the clock's way past one bit
-RD_LOAD = 5.0  # fF on every output
-TAIL = 100.0  # ps after the last cycle, so that its access can end
-SLEW = 20.0  # ps, 0 to 100 % of the clock and all inputs
-SETUP, HOLD = 50.0, 50.0  # ps that inputs are valid before and after the clock edge, as FakeRAM asks
-START = 100.0  # ps before the first clock edge
-KEPT = 60.0  # ps after the next clock edge at which an output is checked; the next access changes it later
-THRESHOLD = 0.2  # V of gate drive at which a transistor counts as turning on
-
-
-@dataclass(frozen=True)
-class Op:
-    """One clock cycle. With ce=False the other inputs are still applied, and must be ignored."""
-    addr: int
-    data: int = 0
-    we: bool = False
-    ce: bool = True
-
-
-@dataclass(frozen=True)
-class Cycle:
-    op: Op
-    output: int | None  # rd_out until KEPT after the next clock edge, modelled bits only; None if a bit is
-    # not at full swing. If `delay` is longer than the cycle, only a later clock edge can capture it.
-    expected: int | None  # None if nothing has been read yet
-    delay: float | None  # ps from the clock edge to the last output that changes
-    split: float | None  # mV on the sense lines when SAE is at half the supply, worst bit; negative is wrong
-    residue: float | None  # mV between two bitlines of a pair when the wordline opens, worst pair
-
-    @property
-    def ok(self) -> bool:
-        return self.output is not None and self.expected in (None, self.output)
-
-
-@dataclass(frozen=True)
-class Result:
-    cycles: list[Cycle]
-    margins: dict[str, float]  # ps, the smallest over all accesses for each rule in RULES; negative is wrong
-    kept: bool  # every modelled cell holds what it should at the end
-    glitch: float  # V, the most gate drive on a wordline or mux line that is not addressed
-
-    @property
-    def ok(self) -> bool:
-        return (self.kept and self.glitch < THRESHOLD and all(c.ok for c in self.cycles)
-                and all(m > 0 for m in self.margins.values()))
-
-
-# What has to be over before what starts, as (first, second). A line is active from when its transistors have
-# THRESHOLD of gate drive until they no longer have it, at the near or at the far end.
-RULES = {
-    "precharge off before wordline on": ("PCHB", "WL"),
-    "read mux off before sense amplifier on": ("YB", "SAE"),
-    "read mux off before write mux on": ("YB", "WY"),
-    "wordline off before precharge on": ("WL", "PCHB"),
-    "write mux off before precharge on": ("WY", "PCHB"),
-    "sense amplifier off before sense precharge on": ("SAE", "SPCB"),
-}
 
 
 class _Deck:
@@ -155,42 +98,6 @@ def _inside(n: control.Netlist, wires: dict[str, float], level: str) -> dict[str
         ohm, _ = _routed(um if ends[net] == 2 else um / 2, level, joints=2)
         out[net] = ohm, um * ROUTED[level]
     return out
-
-
-def _clock(count: int, cycle: float, high: float = 0.5, slew: float = SLEW,
-           first: float = START) -> list[tuple[float, float]]:
-    """`count` cycles from the edge at `first` on, with clk high for the part `high` of each."""
-    points = [(0.0, 0.0)]
-    for i in range(count):
-        for t, v in ((first + i * cycle, 1), (first + (i + high) * cycle, 0)):
-            points += [(t - slew / 2, 1 - v), (t + slew / 2, v)]
-    return points
-
-
-def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float,
-          slew: float = SLEW, first: float = START) -> list[tuple[float, float]]:
-    """An input that is right only from `setup` before to `hold` after each edge, and inverted between."""
-    points = [(0.0, 1 - value(ops[0]))]
-    for i, op in enumerate(ops):
-        edge, v = first + i * cycle, value(op)
-        for t, level in ((edge - setup, v), (edge + hold, 1 - v)):
-            _change(points, t, level, slew)
-    return points
-
-
-def _change(points: list[tuple[float, float]], t: float, level: int, slew: float) -> None:
-    """Let an input go to `level`, half way at `t`. If its last edge is not over by then, it turns back where the two
-    edges cross, and does not get to the supply."""
-    old = points[-1][1]
-    if level == old:
-        return
-    if t - slew / 2 < points[-1][0]:
-        last = points.pop()[0] - slew / 2
-        part = 0.5 + (t - last) / slew / 2
-        points.append(((last + t) / 2, old * part + (1 - old) * (1 - part)))
-    else:
-        points.append((t - slew / 2, old))
-    points.append((t + slew / 2, level))
 
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
@@ -296,98 +203,6 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
         d.x(f"sense_amp{int(against)}", f"rdl{b}", f"rdlb{b}", f"SAE_{b}", f"SPCB_{b}")
 
 
-class _Waves:
-    """Voltages by node, and the times at which they cross a level. Times are in ps."""
-
-    def __init__(self, rows: list[list[float]], nodes: list[str]):
-        self.t = [r[0] * 1e12 for r in rows]
-        self.v = {n: [r[i + 1] for r in rows] for i, n in enumerate(nodes)}
-
-    def index(self, t: float) -> int:
-        return min(bisect.bisect_left(self.t, t), len(self.t) - 1)
-
-    def at(self, node: str, t: float) -> float:
-        i = max(self.index(t), 1)
-        t0, t1, v = self.t[i - 1], self.t[i], self.v[node]
-        return v[i - 1] + (v[i] - v[i - 1]) * min(max((t - t0) / (t1 - t0), 0), 1)
-
-    def crossings(self, node: str, level: float, rising: bool, start: float, stop: float) -> list[float]:
-        v, out = self.v[node], []
-        for i in range(max(self.index(start), 1), self.index(stop) + 1):
-            a, b = v[i - 1], v[i]
-            if (a < level <= b) if rising else (a > level >= b):
-                out.append(self.t[i - 1] + (self.t[i] - self.t[i - 1]) * (level - a) / (b - a))
-        return out
-
-    def active(self, nodes: list[str], level: float, high: bool) -> list[tuple[float, float]]:
-        """Times during which any of the nodes is past the level, as (start, stop)."""
-        spans = []
-        for n in nodes:
-            on = self.crossings(n, level, high, 0, self.t[-1])
-            off = self.crossings(n, level, not high, 0, self.t[-1])
-            if (self.v[n][0] > level) == high:
-                on.insert(0, 0.0)
-            spans += zip(on, [*off, float("inf")])
-        out: list[tuple[float, float]] = []
-        for a, b in sorted(spans):
-            if out and a <= out[-1][1]:
-                out[-1] = (out[-1][0], max(b, out[-1][1]))
-            else:
-                out.append((a, b))
-        return out
-
-
-def _probes(rows: int, bits: tuple[int, ...]) -> list[str]:
-    """The nodes that `_judge` looks at."""
-    real = (0, rows - 1)
-    near, far = bits[0], bits[-1]
-    nodes = [f"{n}_{b}" for b in (near, far) for n in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY")
-                                                                                for c in range(MUX)))]
-    nodes += [f"wl{r}_{b}" for r in real for b in (near, far)] + [f"wl{r}_0" for r in range(rows) if r not in real]
-    nodes += [f"{n}{b}" for b in bits for n in ("rd", "rdl", "rdlb")]
-    nodes += [f"{n}{b}_{c}_{i}" for b in bits for c in range(MUX) for n in ("BL", "BLB") for i in (0, 4)]
-    nodes += [f"{q}{r}_{b}_{c}" for r in real for b in bits for c in range(MUX) for q in ("q", "qb")]
-    return list(dict.fromkeys(nodes))
-
-
-def _judge(w: _Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...], memory: dict[int, int],
-           vdd: float, stop: float, first: float = START) -> Result:
-    """What happened in a simulation up to `stop`. `memory` is what the real rows held at the start; it is
-    changed to what they should hold at the end."""
-    real, near, far = (0, rows - 1), bits[0], bits[-1]
-    mask, nodes = sum(1 << b for b in bits), list(w.v)
-    spans = {}
-    for line in ("PCHB", "SPCB", "SAE", "YB", "WY", "WL"):
-        names = ([f"wl{r}_{b}" for r in real for b in (near, far)] if line == "WL" else
-                 [n for n in nodes if n.startswith(line)])
-        low = line in ("PCHB", "SPCB", "YB")
-        spans[line] = w.active(names, vdd - THRESHOLD if low else THRESHOLD, not low)
-
-    cycles, last = [], None
-    for i, op in enumerate(ops):
-        edge = first + i * cycle
-        expected = memory[op.addr] & mask if op.ce else last
-        if op.ce and op.we:
-            memory[op.addr] = op.data
-        cycles.append(_cycle(w, op, edge, cycle, bits, spans, vdd, expected))
-        last = expected
-    accesses = [op for op in ops if op.ce]
-    margins = {rule: _margin(spans, *pair, accesses) for rule, pair in RULES.items()}
-    kept = all((w.at(f"q{r}_{b}_{c}", stop) - w.at(f"qb{r}_{b}_{c}", stop))
-               * (1 if memory[MUX * r + c] >> b & 1 else -1) > 0.9 * vdd
-               for r in real for b in bits for c in range(MUX))
-    glitch = max([0.0, *(max(w.v[f"wl{r}_0"]) for r in range(rows) if r not in real)])
-    writes = [op for op in accesses if op.we]
-    for line, which, values in (("WL", accesses, real), ("YB", accesses, range(MUX)), ("WY", writes, range(MUX))):
-        for (a, b), op in zip(spans[line], which):  # while the addressed one is on
-            for v in values:
-                if v != (op.addr // MUX if line == "WL" else op.addr % MUX):
-                    node = f"wl{v}_{near}" if line == "WL" else f"{line}{v}_{near}"
-                    span = w.v[node][w.index(a):w.index(b) + 1]
-                    glitch = max(glitch, vdd - min(span) if line == "YB" else max(span))
-    return Result(cycles, margins, kept, glitch)
-
-
 def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
@@ -408,60 +223,22 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
     _circuit(d, rows, cols, bits, logic or control.control(rows, lvt=lvt), memory, flip, wires, lvt)
 
     stop = START + len(ops) * cycle + TAIL
-    d.source("clk", _clock(len(ops), cycle, high))
-    d.source("ce", _wave(ops, lambda op: int(op.ce), cycle, setup, hold))
-    d.source("we", _wave(ops, lambda op: int(op.we), cycle, setup, hold))
+    d.source("clk", clock(len(ops), cycle, high))
+    d.source("ce", wave(ops, lambda op: int(op.ce), cycle, setup, hold))
+    d.source("we", wave(ops, lambda op: int(op.we), cycle, setup, hold))
     for i in range((MUX * rows).bit_length() - 1):
-        d.source(f"addr{i}", _wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
+        d.source(f"addr{i}", wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
     for b in bits:
-        d.source(f"wd{b}", _wave(ops, lambda op, b=b: op.data >> b & 1, cycle, setup, hold))
+        d.source(f"wd{b}", wave(ops, lambda op, b=b: op.data >> b & 1, cycle, setup, hold))
 
-    nodes = _probes(rows, bits)
+    nodes = probes(rows, bits)
     res = ngspice.run("\n".join(d.lines), {"tran": (f"tran {step}p {stop}p", [f"v({n})" for n in nodes])},
                       corner, timeout=600, temperature=temperature)["tran"]
-    w = _Waves(res, nodes)
+    w = Waves(res, nodes)
     if w.t[-1] < stop - 1:
         raise RuntimeError(f"the simulation stopped at {w.t[-1]:.0f} ps of {stop:.0f} ps")
 
-    return _judge(w, ops, cycle, rows, bits, memory, vdd, stop)
-
-
-def _margin(spans, first: str, second: str, accesses: list[Op]) -> float:
-    """Smallest time from the end of `first` to the start of `second`, or -inf if the two did not take
-    turns once per access."""
-    writes = sum(op.we for op in accesses)
-    want = {"PCHB": len(accesses) + 1, "SPCB": len(accesses) + 1, "WY": writes}
-    if any(len(spans[n]) != want.get(n, len(accesses)) for n in (first, second)):
-        return float("-inf")
-    a, b = spans[first], spans[second]
-    if second in ("PCHB", "SPCB"):  # precharging before the first access does not follow anything
-        b = b[1:]
-    which = [i for i, op in enumerate(accesses) if op.we]
-    if second == "WY":
-        a = [a[i] for i in which]
-    elif first == "WY":
-        b = [b[i] for i in which]
-    return min((y[0] - x[1] for x, y in zip(a, b)), default=float("inf"))
-
-
-def _cycle(w: _Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float, expected) -> Cycle:
-    level = {b: w.at(f"rd{b}", edge + cycle + KEPT) for b in bits}
-    clear = all(not 0.1 * vdd < v < 0.9 * vdd for v in level.values())
-    output = sum((v > vdd / 2) << b for b, v in level.items()) if clear else None
-    changes = [t - edge for b in bits for rising in (True, False)
-               for t in w.crossings(f"rd{b}", vdd / 2, rising, edge + KEPT, edge + cycle + KEPT)]
-    split = residue = None
-    if op.ce and expected is not None:
-        splits = []
-        for b in (bits[0], bits[-1]):
-            for t in w.crossings(f"SAE_{b}", vdd / 2, True, edge, edge + cycle)[:1]:
-                splits.append(1000 * (w.at(f"rdl{b}", t) - w.at(f"rdlb{b}", t)) * (1 if expected >> b & 1 else -1))
-        split = min(splits, default=None)
-        opened = next((a for a, _ in spans["WL"] if edge < a < edge + cycle), None)
-        if opened is not None:
-            residue = max(1000 * abs(w.at(f"BL{b}_{c}_{i}", opened) - w.at(f"BLB{b}_{c}_{i}", opened))
-                          for b in bits for c in range(MUX) for i in (0, 4))
-    return Cycle(op, output, expected, max(changes, default=None), split, residue)
+    return judge(w, ops, cycle, rows, bits, memory, vdd, stop)
 
 
 def _input_circuits() -> dict[str, control.Netlist]:
@@ -529,7 +306,7 @@ def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7, step: floa
                     d.add(f".ic v({name}.act)=0 v({name}.actn)={vdd}")
     names = [n for outs in nodes.values() for n in outs]
     stop = edge + 200  # long enough for an address latch or ACT to let go of what it holds
-    w = _Waves(ngspice.run("\n".join(d.lines), {"tran": (f"tran 1p {stop}p", [f"v({n})" for n in names])},
+    w = Waves(ngspice.run("\n".join(d.lines), {"tran": (f"tran 1p {stop}p", [f"v({n})" for n in names])},
                            corner, timeout=600)["tran"], names)
 
     def arrives(key) -> float:

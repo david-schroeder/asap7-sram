@@ -29,8 +29,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 
 from ..circuits import MUX
-from . import access, constraints, extracted, ngspice
-from .access import Op, Result
+from . import constraints, cycles, extracted, ngspice
+from .cycles import Op, Result
 from .extracted import Model
 
 
@@ -114,7 +114,7 @@ def _sequence(m: Model) -> tuple[list[Op], dict[int, int]]:
 
 
 def _right(r: Result) -> bool:
-    return r.kept and r.glitch < access.THRESHOLD and all(c.ok for c in r.cycles)
+    return r.kept and r.glitch < cycles.THRESHOLD and all(c.ok for c in r.cycles)
 
 
 def _settings(c: Corner) -> dict:
@@ -133,7 +133,7 @@ def _delay(m: Model, c: Corner, clk_slew: float, loads: tuple[float, ...], cycle
     out = {edge: {"delay": [0.0] * m.bits, "slew": [0.0] * m.bits} for edge in ("rise", "fall")}
     for i in range(1, len(ops)):
         edge_time = extracted.first_edge(clk_slew) + i * cycle
-        span = edge_time + access.KEPT, edge_time + cycle + access.KEPT
+        span = edge_time + cycles.KEPT, edge_time + cycle + cycles.KEPT
         for b in range(m.bits):
             for edge, rising in (("rise", True), ("fall", False)):
                 at = [w.crossings(f"rd{b}", part * c.voltage, rising, *span) for part in (0.5, 0.1, 0.9)]

@@ -9,7 +9,7 @@ For the setup time an input changes once per cycle, `x` before the rising edge o
 time. For the hold time it is right only from a given setup time before the edge to `x` after it, because a timing
 tool grants both at once, and with slow edges the time between can be too short for a latch. A cycle passes if
 everything that the input controls does the same as in a cycle where `x` is large: the same edges at half the supply,
-none more than LATE later or earlier, and no line that should stay closed gets more than access.THRESHOLD of gate
+none more than LATE later or earlier, and no line that should stay closed gets more than THRESHOLD of gate
 drive. What is watched
   * addr_in: all wordlines and the select lines of the read mux
   * ce_in: the same, and the latch ACT that starts an access. Its other value must start nothing
@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 from ..circuits import MUX
 from ..pex.extract import GROUND, SUPPLIES, Device
 from ..pex.reduce import Network, eliminate, join
-from . import access, extracted
+from . import cycles, extracted
 from .extracted import FULL, TAU, VDD, Model
 
 LATE = 3.0  # ps
@@ -112,7 +112,7 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
     ramp = slew / FULL
     first = (extracted.START + 1.25 * max(clk_slew, slew) + max(x for xs in offsets.values() for x in xs)
              + (max(setup.values()) if setup else 0))
-    clock = access._clock(count, cycle, 0.5, clk_slew / FULL, first)
+    clock = cycles.clock(count, cycle, 0.5, clk_slew / FULL, first)
     stop = first + count * cycle
     lines = [f"vdd {VDD} 0 {vdd}", *f.network.spice(),
              *(f".ic v({n})={vdd * v:g}" for n, v in f.start.items()),
@@ -124,13 +124,13 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
         for i in range(count if name in offsets else 0):
             edge, x, value = first + i * cycle, offsets[name][max(i - 1, 0) // 2], 1 - i % 2
             if setup is None:
-                access._change(points, edge - x, value, ramp)
+                cycles.change(points, edge - x, value, ramp)
             else:
-                access._change(points, edge - setup[name], value, ramp)
-                access._change(points, edge + x, 1 - value, ramp)
-                access._change(points, edge + cycle - setup[name] - ramp - WRONG, value, ramp)
+                cycles.change(points, edge - setup[name], value, ramp)
+                cycles.change(points, edge + x, 1 - value, ramp)
+                cycles.change(points, edge + cycle - setup[name] - ramp - WRONG, value, ramp)
         lines += [extracted.source(pin, points, vdd) for pin in pins]
-    nodes = {n for name in offsets for n in f.watched[name]}
+    nodes = dict.fromkeys(n for name in offsets for n in f.watched[name])
     w = extracted.transient(lines, {n: f"v({n})" for n in nodes}, stop, corner, temperature)
 
     def events(node: str, i: int) -> list[tuple[bool, float]]:
@@ -144,7 +144,7 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
         if not want:
             a, b = w.index(first + i * cycle - SETTLE), w.index(first + (i + 1) * cycle - SETTLE)
             piece = w.v[node][a:b]
-            return not got and max(piece) - piece[0] < access.THRESHOLD > piece[0] - min(piece)
+            return not got and max(piece) - piece[0] < cycles.THRESHOLD > piece[0] - min(piece)
         return len(want) == len(got) and all(a[0] == b[0] and abs(a[1] - b[1]) <= LATE for a, b in zip(want, got))
 
     for name in offsets:

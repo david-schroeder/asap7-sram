@@ -14,7 +14,7 @@ What is not
   * Devices are nominal but for that offset.
 
 The deck starts with ACT low, all bitlines precharged and the cells as given. The runs are judged by the rules of
-access.py, so that the two can be compared.
+cycles.py, so that the two can be compared.
 """
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -27,8 +27,8 @@ from ..macro_layout import MacroLayout
 from ..macro_layout.floorplan import ROW
 from ..pex.extract import GROUND, METALS, SUPPLIES, Device, Extraction
 from ..pex.reduce import Network, reduce
-from . import access, ngspice, path
-from .access import START, TAIL, Op, Result
+from . import cycles, ngspice, path
+from .cycles import START, TAIL, Op, Result
 
 VDD = "vdd"
 ROWS_PER_LOAD = 16  # rows whose turned-off pass-gates are put on one point of a bitline
@@ -36,7 +36,7 @@ TAU = 0.2  # ps, see pex.reduce. With 0.02 the delays are the same within 0.1 ps
 STEPS = (2.0, 1.0)  # ps between two points of a simulation at most; both give the same delays within 0.3 ps
 OPTIONS = ".option klu trtol=7"  # the usual trtol of 1 gives the same delays and takes 20 % longer
 FULL = 0.8  # part of the supply between 10 and 90 %, where a slew counts
-SLEW = FULL * access.SLEW  # ps, that of access.py
+SLEW = FULL * cycles.SLEW  # ps, that of access.py
 
 
 @dataclass(frozen=True)
@@ -243,10 +243,10 @@ def deck(m: Model, vdd: float, memory: dict[int, int], flip: bool = False) -> li
 
 
 def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, vdd: float = 0.7,
-            memory: dict[int, int] | None = None, flip: bool = False, setup: float | dict[str, float] = access.SETUP,
-            hold: float | dict[str, float] | None = access.HOLD, high: float = 0.5, temperature: float = ngspice.ROOM,
+            memory: dict[int, int] | None = None, flip: bool = False, setup: float | dict[str, float] = cycles.SETUP,
+            hold: float | dict[str, float] | None = cycles.HOLD, high: float = 0.5, temperature: float = ngspice.ROOM,
             clk_slew: float = SLEW, slew: float = SLEW,
-            loads: tuple[float, ...] | None = None) -> tuple[Result, access._Waves]:
+            loads: tuple[float, ...] | None = None) -> tuple[Result, cycles.Waves]:
     """Run `ops`, one per clock cycle of `cycle` ps, like access.simulate. `setup` and `hold` can have one value for
     each input, as {"we_in": ...}. Without `hold`, inputs keep their value until `setup` before the next edge. Slews
     are 10 to 90 %, in ps, and `loads` are the fF on each output. The waves have the nodes of access.py, and the
@@ -260,21 +260,21 @@ def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, v
     inputs = {"ce_in": lambda op: int(op.ce), "we_in": lambda op: int(op.we)}
     inputs |= {f"addr_in[{i}]": lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())}
     inputs |= {f"wd_in[{b}]": lambda op, b=b: op.data >> b & 1 for b in range(m.bits)}
-    lines.append(source("clk", access._clock(len(ops), cycle, high, clk_slew / FULL, first), vdd))
+    lines.append(source("clk", cycles.clock(len(ops), cycle, high, clk_slew / FULL, first), vdd))
     for pin, value in inputs.items():
         name = pin.split("[")[0]
         before, after = (x[name] if isinstance(x, dict) else x for x in (setup, hold))
         points = (_steady(ops, value, cycle, before, slew / FULL, first) if after is None else
-                  access._wave(ops, value, cycle, before, after, slew / FULL, first))
+                  cycles.wave(ops, value, cycle, before, after, slew / FULL, first))
         lines.append(source(pin, points, vdd))
-    lines += [f"Cload{b} rd_out[{b}] 0 {fF}f" for b, fF in enumerate(loads or (access.RD_LOAD,) * m.bits)]
+    lines += [f"Cload{b} rd_out[{b}] 0 {fF}f" for b, fF in enumerate(loads or (cycles.RD_LOAD,) * m.bits)]
 
     bits = tuple(range(m.bits))
-    vectors = {n: f"v({m.nodes[n]})" for n in access._probes(m.rows, bits)}
+    vectors = {n: f"v({m.nodes[n]})" for n in cycles.probes(m.rows, bits)}
     currents = {f"i({p})": f"i(v{p})" for p in ("clk", *inputs)} | {"i(vdd)": "i(vdd)"}
     w = transient(lines, vectors | currents, stop, corner, temperature)
     w.v |= {n: [-x for x in w.v[n]] for n in currents}  # ngspice counts the current into a source
-    return access._judge(w, ops, cycle, m.rows, bits, memory, vdd, stop, first), w
+    return cycles.judge(w, ops, cycle, m.rows, bits, memory, vdd, stop, first), w
 
 
 def first_edge(clk_slew: float = SLEW, slew: float = SLEW) -> float:
@@ -302,7 +302,7 @@ def source(pin: str, points: list[tuple[float, float]], vdd: float) -> str:
 
 
 def transient(lines: list[str], vectors: dict[str, str], stop: float, corner: str, temperature: float,
-              steps: tuple[float, ...] = STEPS) -> access._Waves:
+              steps: tuple[float, ...] = STEPS) -> cycles.Waves:
     """Run up to `stop` ps and return the `vectors`, given as {name: ngspice vector}. If ngspice gives up it is run
     again with the next of `steps`."""
     def plain(text: str) -> str:  # ngspice takes no brackets in names
@@ -311,8 +311,8 @@ def transient(lines: list[str], vectors: dict[str, str], stop: float, corner: st
     for step in steps:
         rows = ngspice.run(plain("\n".join([OPTIONS, f".save {' '.join(vectors.values())}", *lines])),
                            {"tran": (f"tran {step}p {stop}p", list(map(plain, vectors.values())))},
-                           corner, timeout=3000, temperature=temperature)["tran"]
-        w = access._Waves(rows, list(vectors))
+                           corner, timeout=3000, temperature=temperature, keep=True)["tran"]
+        w = cycles.Waves(rows, list(vectors))
         if w.t[-1] > stop - 1:
             return w
     raise RuntimeError(f"the simulation stopped at {w.t[-1]:.0f} ps of {stop:.0f} ps")
