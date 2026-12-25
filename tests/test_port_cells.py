@@ -4,7 +4,7 @@ through the same steps in the same test."""
 import pytest
 from conftest import needs_klayout, needs_sim, without
 
-from asap7_sram import array, geom
+from asap7_sram import array, geom, macro
 from asap7_sram.cells import BITCELLS, Bitcell1R1W, Bitcell2R1W, Bitcell2R2W
 from asap7_sram.cells.bitcell import reference_devices
 from asap7_sram.ports import SINGLE, CellType, Port
@@ -118,6 +118,12 @@ def test_dummy_read_bitlines_have_to_be_tied():
     ties = [(117, y + 228, 135, y + 244), (right - 135, y + 228, right - 117, y + 244)]  # M2 from VSS to the bitlines
     assert matches(*without(ly, top, "m2"), Bitcell2R1W)
     assert not matches(*without(ly, top, "m2", *ties), Bitcell2R1W)
+
+
+@pytest.mark.parametrize("bitcell", [Bitcell1R1W, Bitcell2R1W, Bitcell2R2W])
+def test_circuits_of_the_6t_cell_are_not_put_around_other_cells(bitcell):
+    with pytest.raises(ValueError, match="no circuits"):
+        macro.datapath(geom.new_layout(), bitcell, 16, 8)
 
 
 def test_names_and_transistors_of_the_ports():
