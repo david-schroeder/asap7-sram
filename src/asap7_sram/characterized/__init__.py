@@ -35,7 +35,7 @@ JOBS = 6  # simulations at a time, each with up to 90 MB of memory, and 550 MB f
 #   * what is not simulated: the drop on the supply wires, and mismatch besides that offset. This is a guess.
 DELAY = 1.17  # times the delay and slew of the outputs
 PERIOD = 1.17  # times the shortest cycle and the shortest time that clk is high or low
-CONSTRAINT = 10.0  # ps on every setup and hold time
+CONSTRAINT = 12.0  # ps on every setup and hold time
 
 
 class Stale(Exception):
