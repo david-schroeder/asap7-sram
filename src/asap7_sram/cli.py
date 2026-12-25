@@ -95,8 +95,8 @@ def cmd_macro(args) -> int:
     words, bits, count = args.words, args.bits, None
     if args.rows or args.cols:
         words, bits, count = (args.rows or 16) * MUX, (args.cols or 32) // MUX, 1
-    built = assembly.build(ly, cell, words, bits, control.timing(words // MUX), config.BUILD / "openroad", args.lvt,
-                           count)
+    folder = config.BUILD / "openroad" / f"{words}x{bits}"  # of its own, so that several can be built at once
+    built = assembly.build(ly, cell, words, bits, control.timing(words // MUX), folder, args.lvt, count)
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
     print(f"{built.cell.name}: {built.width / 1000:.3f} x {built.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
