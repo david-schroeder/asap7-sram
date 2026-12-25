@@ -7,26 +7,32 @@ So rd_out shows the old word during a write. With ce_in low nothing happens and 
 where FakeRAM makes it unknown.
 
 One access
-  * The edge sets a flip-flop, ACT, if ce_in is high. A delay chain resets it when the access is over, so
-    the length of the clock's high phase does not matter.
-  * ACT turns the precharge off, and one gate later WLEN opens the wordline and the read mux.
-  * SENSE rises after the first part of the chain. It closes the read mux and then, in a write, opens the
+  * The address is decoded before the edge. Its latches are transparent while clk is low and no access runs.
+  * clk and the latched ce_in pull set_n low. That sets a latch, ACT, and turns the precharge off. WLEN is ACT
+    with a driver; it opens the wordline and the read mux.
+  * SENSE rises after the first part of a delay chain. It closes the read mux and then, in a write, opens the
     write mux. AMPLIFY follows two gates later and starts the sense amplifiers, which set the output latches.
-  * DONE rises one gate after SENSE and resets ACT. That closes the wordline and the muxes and stops the
-    sense amplifiers. The precharge waits for HOLD, a delayed copy of WLEN.
-Every two-input gate of the chain gets ACT as well, so the chain is ready again soon after ACT has fallen.
-The clock period has to be long enough for the precharge between two accesses. If it is much too short, ACT
-is still being reset at the next edge, and that access is skipped.
+  * DONE rises two gates after SENSE. It resets ACT, which closes the wordline and the muxes and stops the sense
+    amplifiers. The precharge waits for HOLD, a delayed copy of WLEN.
+  * DONE also pulls `again` low until clk has fallen. So an access runs once per edge and takes the same time
+    whether clk stays high for longer or for less than that.
+Every two-input gate of the chain gets WLEN as well, so the chain is ready again soon after WLEN has fallen.
+The clock period has to be long enough for the precharge between two accesses. If it is much too short, DONE
+is still there at the next edge, and that access is skipped.
+
+What limits the time from clock to data: the wordline must not open before the precharge is off in the last
+column, which is late because PCHB runs over all columns on 18 nm wide M1. A parallel M3 line would let the
+wordline open about 20 ps earlier. The split on the sense lines is that at the end of the read mux; the time from
+there to SAE adds nothing to it.
 
 Why a delay chain and not a replica bitline: at 16 rows most of the time up to SAE is spent in gates, which
-the chain follows. The sense lines are 143 to 157 mV apart at SAE over TT, SS and FF at 0.7 V, 111 mV or more with
-the pessimistic wires of pex, and 116 mV at SS and 0.63 V; the assumed offset of the amplifier is 30 mV. A replica
-would shorten the access at FF by a few ps, and it needs its own column in the array. More rows change that. The
-default Timing fits 16 rows only: with 64 rows it fails.
+the chain follows. A replica needs its own column in the array. With the wires of the first macro the sense lines
+are 135 to 155 mV apart at SAE over TT, SS and FF at 0.7 V, and 109 mV both at SS with the pessimistic wires of pex
+and at SS and 0.63 V. The assumed offset of the amplifier is 30 mV. More rows change that: the default Timing fits
+16 rows only, and leaves about 65 mV with 64 rows.
 
 clk runs to every register without a buffer. One in front of the data registers would make wd_in need more hold
-than the 50 ps that FakeRAM asks. The way to the blocks matters most for PCHB: with 4 um of 18 nm wide M3 instead
-of the 1.5 um assumed in sim/access.py the wordline opens 5 ps too early at FF; 36 nm wide wire is good for 8 um.
+than the 50 ps that FakeRAM asks.
 
 The transistors come from the PDK's netlist of the RVT library and are read when needed.
 """
@@ -42,6 +48,7 @@ from .verify import lvs
 
 _SUFFIX = "_ASAP7_75t_R"
 _SUPPLIES = ("VDD", "VSS")
+OUTPUTS = ("Y", "Q", "QN", "H")  # pins of the cells
 
 
 @cache
@@ -74,7 +81,7 @@ def extracted_cell(name: str, short: float = float("inf")) -> str:
     for line in lines:
         kind, *words = line.split()
         if kind[0] == "M":
-            devices.append((words[:3], words[4].lower(), re.search(r"nfin=(\d+)", line.lower())[1]))
+            devices.append((words[:3], words[4].lower(), int(re.search(r"nfin=(\d+)", line.lower())[1])))
         elif kind.startswith("cc_"):
             caps.append((*words[:2], float(words[2][:-1])))
         else:  # the wires of one net
@@ -98,9 +105,13 @@ def extracted_cell(name: str, short: float = float("inf")) -> str:
     total: Counter = Counter()
     for a, b, fF in caps:
         total[tuple(sorted((node(a), node(b))))] += fF
+    fingers: Counter = Counter()
+    for (d, g, s), model, nfin in devices:
+        d, s = sorted((node(d), node(s)))
+        fingers[d, node(g), s, model] += nfin
     out = [f".subckt {name}{_SUFFIX} {' '.join(library()[name].pins)}"]
-    out += [f"N{i} {' '.join(map(node, dgs))} {'VSS' if model[0] == 'n' else 'VDD'} 0 {model} l=20n nfin={nfin}"
-            for i, (dgs, model, nfin) in enumerate(devices)]
+    out += [f"N{i} {d} {g} {s} {'VSS' if model[0] == 'n' else 'VDD'} 0 {model} l=20n nfin={nfin}"
+            for i, ((d, g, s, model), nfin) in enumerate(fingers.items())]
     out += [f"R{i} {node(a)} {node(b)} {max(ohm, 0.01):.4g}" for i, (a, b, ohm) in enumerate(resistors)
             if node(a) != node(b)]
     out += [f"C{i} {a} {b} {fF:.4g}f" for i, ((a, b), fF) in enumerate(total.items()) if a != b]
@@ -134,7 +145,7 @@ class Netlist:
         """Add a cell that drives `out`. Inputs go to the cell's inputs in alphabetical order, unless
         they are given by pin name. Returns `out`."""
         free = [p for p in library()[cell].pins if p not in (*_SUPPLIES, *pins)]
-        output = next(p for p in free if p in ("Y", "Q", "QN", "H"))
+        output = next(p for p in free if p in OUTPUTS)
         free = sorted(p for p in free if p != output)
         if len(free) != len(inputs):
             raise ValueError(f"{cell} for {out} needs inputs {free}, got {inputs}")
@@ -162,13 +173,17 @@ class Netlist:
                     for m in library()[g.cell].devices]
         return out
 
-    def spice(self, wire: float = 0.0) -> str:
-        """ngspice subcircuit, with `wire` fF on every internal net. It needs those from `spice_cells`."""
+    def spice(self, wires: dict[str, tuple[float, float]] | None = None) -> str:
+        """ngspice subcircuit. It needs those from `spice_cells`. `wires` gives (ohm, fF) of internal nets: `net_out`
+        is then the output that drives the net, and all inputs are on the other side of the resistance."""
+        wires = wires or {}
         lines = [f".subckt {self.name} {' '.join(self.pins)} {' '.join(_SUPPLIES)}"]
         for g in self.gates:
-            nets = {**g.nets, **{s: s for s in _SUPPLIES}}
+            nets = {**{p: f"{n}_out" if n in wires and p in OUTPUTS else n for p, n in g.nets.items()},
+                    **{s: s for s in _SUPPLIES}}
             lines.append(f"x{g.name} {' '.join(nets[p] for p in library()[g.cell].pins)} {g.cell}{_SUFFIX}")
-        lines += [f"c{n} {n} 0 {wire}f" for n in self.internal() if wire]
+        for n, (ohm, fF) in wires.items():
+            lines += [f"r{n} {n}_out {n} {ohm:.4g}", f"c{n}_out {n}_out 0 {fF / 2:.4g}f", f"c{n} {n} 0 {fF / 2:.4g}f"]
         return "\n".join([*lines, f".ends {self.name}"])
 
 
@@ -186,11 +201,11 @@ def state_net(cell: str, extracted: bool = True) -> str:
 
 @dataclass(frozen=True)
 class Timing:
-    """Cells in series on the delays of an access. Two-input cells get ACT on the second input."""
-    wordline: tuple[str, ...] = ()  # ACT to WLEN: the precharge has to be off first
-    sense: tuple[str, ...] = ("AND2x2",) * 6  # ACT to SENSE: the bitlines need time
-    amplify: tuple[str, ...] = ("AND2x2",) * 2  # SENSE to AMPLIFY: the read mux has to be off first
-    write: tuple[str, ...] = ("AND2x2",)  # SENSE to DONE: a write needs time, and so do the output latches
+    """Cells in series on the delays of an access. The further inputs of gates get WLEN."""
+    wordline: tuple[str, ...] = ()  # WLEN to the address lines, if the precharge needs longer to turn off
+    sense: tuple[str, ...] = ("AND2x2", "AND2x2", "AND3x2")  # WLEN to SENSE: the bitlines need time
+    amplify: tuple[str, ...] = ("AND2x2", "BUFx3")  # SENSE to AMPLIFY: the read mux has to be off first
+    write: tuple[str, ...] = ("AND2x2",) * 2  # SENSE to DONE: a write needs time, and so do the output latches
     hold: tuple[str, ...] = ("HB2xp67",)  # end of WLEN to HOLD: the wordline has to be off first
 
 
@@ -216,44 +231,51 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     n.part = "registers"
     address = []
     for i in range(count):
-        n.add("DFFHQNx1", f"an{i}", "clk", f"addr{i}")
-        address.append((n.add("INVx2", f"a{i}", f"an{i}"), f"an{i}"))
+        n.add("DLLx1", f"a{i}", CLK="closed", D=f"addr{i}")
+        address.append((f"a{i}", n.add("INVx2", f"an{i}", f"a{i}")))
+    n.add("DLLx3", "en", CLK="clk", D="ce")
     n.add("DFFHQNx1", "wen", "clk", "we")
     n.add("INVx1", "wq", "wen")
 
     # ACT, and the chain that ends it
     n.part = "timing"
-    n.add("TIEHIx1", "high")
-    n.add("DFFASRHQNx1", "actn", CLK="clk", D="ce", RESETn="donen", SETn="high")
-    n.add("INVx5", "act", "actn")
+    n.add("NAND3x2", "set_n", "clk", "en", "again")
+    n.add("NAND2x2", "act", "set_n", "actn")
+    n.add("NAND2xp5", "actn", "act", "donen")
+    n.add("BUFx8", "wlen", "act")
+    n.add("NAND2xp5", "ended", "donen", "again")
+    n.add("NAND2xp5", "again", "ended", "clk")
+    n.add("OR2x2", "closed", "act", "clk")  # the address latches
 
     def chain(name: str, start: str, cells: tuple[str, ...]) -> str:
         for i, cell in enumerate(cells):
-            gated = "B" in library()[cell].pins
-            start = n.add(cell, f"{name}{i}", start, *(("act",) if gated else ()))
+            gates = len(library()[cell].pins) - 4  # inputs besides the first one
+            start = n.add(cell, f"{name}{i}", start, *("wlen",) * gates)
         return start
 
-    n.add("AND2x4", "wlen", "act", chain("wl", "act", timing.wordline))
-    sense = chain("s", "act", timing.sense)
+    sense = chain("s", "wlen", timing.sense)
     amplify = chain("e", sense, timing.amplify)
     n.add("INVx1", "donen", chain("d", sense, timing.write))
 
-    # Precharge off while ACT or HOLD is high
-    n.add("INVx1", "holdn", chain("h", "wlen", timing.hold))
-    n.add("NAND2x1p5", "busy", "actn", "holdn")
+    # Precharge off while ACT or HOLD is high, and already when ACT is about to rise
+    # The weak inverter is part of the delay: in the extracted macro WY needs longer to fall than the wordline
+    n.add("INVxp33", "holdn", chain("h", "wlen", timing.hold))
+    n.add("NAND3x2", "busy", "set_n", "actn", "holdn")
 
     # Only XA carries the timing, XB just follows the address
     n.part = "rows"
     low, high = address[col_bits:col_bits + row_bits[0]], address[col_bits + row_bits[0]:]
-    _decode(n, "XA", low, {1: "AND2x2", 2: "AND3x2", 3: "AND4x1"}, "wlen")
+    start = chain("wl", "wlen", timing.wordline)
+    for line, dec in zip(xa, _decode(n, "dec", low, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})):
+        n.add("AND2x2", line, start, dec)
     _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})
 
     n.part = "columns"
     n.add("BUFx12f", "PCHB", "busy")
     n.add("BUFx5", "SPCB", "busy")
-    n.add("INVx2", "sensen", sense)
-    n.add("AND3x1", "wgate", "act", sense, "wq")
-    n.add("NAND2x1", "saen", "act", amplify)
+    n.add("INVx5", "sensen", sense)
+    n.add("AND3x1", "wgate", "wlen", sense, "wq")
+    n.add("NAND2x1", "saen", "wlen", amplify)
     n.add("INVx8", "SAE", "saen")
     for i, dec in enumerate(_decode(n, "col", address[:col_bits], {2: "AND2x2"})):
         n.add("AND3x2", f"yp{i}", dec, "wlen", "sensen")
@@ -266,8 +288,8 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
 def bit_slice() -> Netlist:
     """Everything that exists once per bit: the data register, and the latch that keeps what the sense
     amplifier has found while the sense lines are precharged."""
-    n = Netlist("bit_slice", ("ck", "wd", "D", "RDL", "RDLB", "rd"))
-    n.add("DFFHQNx1", "dn", "ck", "wd")
+    n = Netlist("bit_slice", ("clk", "wd", "D", "RDL", "RDLB", "rd"))
+    n.add("DFFHQNx1", "dn", "clk", "wd")
     n.add("INVx3", "D", "dn")
     n.add("NAND2xp5", "q", "RDLB", "qn")
     n.add("NAND2xp5", "qn", "RDL", "q")

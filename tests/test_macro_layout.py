@@ -16,7 +16,7 @@ from asap7_sram.verify import drc, lvs
 pytestmark = [needs_pdk, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH")]
 
 CELL = BITCELLS["111"]
-TIMINGS = {"default": Timing(), "one gate more": Timing(sense=("AND2x2",) * 7)}
+TIMINGS = {"default": Timing(), "one gate more": Timing(sense=(*Timing().sense, "AND2x2"))}
 
 
 def build(rows, cols, *args, **kwargs):
@@ -84,7 +84,7 @@ def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
 def test_original_buffers_break_a_rule(small, tmp_path, monkeypatch):
     assert not markers(*without(small[0], small[1].cell, "m1"), tmp_path)
     monkeypatch.setattr(logic, "CLEAN", {})
-    ly, built = build(16, 8)
+    ly, built = build(16, 8, Timing(amplify=("AND2x2", "BUFx2")))
     assert {m.rule for m in markers(ly, built.cell, tmp_path)} == {"SDT.ACTIVE.AUX.2"}
 
 
@@ -103,7 +103,7 @@ def test_line_cut_at_the_edge_of_the_data_path_fails_lvs(small, net):
     assert not lvs.check(*without(ly, built.cell, metal, cut), *ref).match
 
 
-@pytest.mark.parametrize("net", ["ck", "clk", "addr_in[5]", "wd_in[0]", "rd_out[1]", "bit1_qn", "ctl_wlen"])
+@pytest.mark.parametrize("net", ["clk", "addr_in[5]", "wd_in[0]", "rd_out[1]", "bit1_qn", "ctl_wlen"])
 def test_open_wire_fails_lvs(small, net):
     """Control logic to bit slices, pins to cells, and wires inside a part."""
     ly, built, ref = small
@@ -115,7 +115,7 @@ def test_open_wire_fails_lvs(small, net):
 
 
 @pytest.mark.parametrize("part,a,b", [(0, "WY0", "WY1"), (0, "SAE", "SPCB"), (0, "XA1", "XB1"), (1, "RDL0", "RDLB0"),
-                                      (1, "ck", "D0"), (0, "ce_in", "we_in")])
+                                      (1, "clk", "D0"), (0, "ce_in", "we_in")])
 def test_swapped_lines_fail_lvs(small, part, a, b):
     """The netlist has two lines swapped where they enter the control logic or a bit slice."""
     ly, built, (_, pins) = small

@@ -9,32 +9,33 @@ What is modelled
   * Resistance and capacitance of all lines and circuits of the data path as in path.py, from pex/values.py.
     Bit 0 and the last row are nearest to the control logic.
   * The capacitance inside the control logic's cells, from the PDK's own extraction, except at level "low".
+  * The control logic's wires, each with its length in the first macro and the values of an average wire.
   * An offset of path.OFFSET in every sense amplifier. It is against a 1 in even bits and against a 0 in odd
     ones, or the other way round with flip=True.
 
 What is not
-  * The control logic has no layout, so its wires are guesses: LOCAL, TO_LINES and TO_DATA.
   * No coupling between lines that switch, no resistance inside the control logic's cells, no mismatch
     besides the offset.
+  * Wires of nets that the first macro does not have. They are guesses, see _um.
 """
 import bisect
+from collections import Counter
 from dataclasses import dataclass
+from itertools import product
 
 from .. import control, macro
 from ..circuits import MUX, SENSE_AMP
 from ..pex.process import per_um, process
 from ..pex.values import values
+from ..pex.wires import LENGTHS
 from . import ngspice, path
 
-# Wires of the control logic, in um, all 18 nm wide on M2 or M3. Guesses until it has a layout.
-LOCAL = 1.0  # every net between two of its cells
-TO_LINES = 1.5  # from the control logic to the end of each line that runs into the blocks
-TO_DATA = 1.5  # from the clock pin to the first data register
-BIT = MUX * 0.216  # the clock's way past one bit
 # fF per um by level: an average signal wire in the ASAP7 platform of OpenROAD-flow-scripts (setRC.tcl), times
-# what process.py makes of the same capacitance tables
+# what process.py makes of the same capacitance tables. An extraction of the first macro gives 0.08 to 0.13
 ROUTED = {"low": 0.121, "nominal": 0.139, "high": 0.173}
-
+JOINT = {"low": 40.0, "nominal": 120.0, "high": 250.0}  # ohm of the vias and contacts at each end of a wire
+LOCAL = 1.0  # um, a wire of the control logic that the first macro does not have
+BIT = MUX * 0.216  # um, the clock's way past one bit
 RD_LOAD = 5.0  # fF on every output
 TAIL = 100.0  # ps after the last cycle, so that its access can end
 SLEW = 20.0  # ps, 0 to 100 % of the clock and all inputs
@@ -113,8 +114,8 @@ class _Deck:
         self.add(path.pi(f"w{self.name()}", a, b, max(ohm, 0.01), fF))
 
     def routed(self, a: str, b: str, um: float) -> None:
-        """One of the control logic's wires."""
-        self.wire(a, b, um * per_um(process(self.level).m123, 18), um * ROUTED[self.level])
+        """One of the wires that the router makes, 18 nm wide on M2 or M3, up to where another line takes over."""
+        self.wire(a, b, *_routed(um, self.level))
 
     def ladder(self, source: str, name: str, count: int, ohm: float, fF: float) -> None:
         """Line from `source` past the nodes name_0 .. name_{count - 1}, with `ohm` and `fF` between two."""
@@ -122,13 +123,37 @@ class _Deck:
         for a, b in zip(nodes, nodes[1:]):
             self.wire(a, b, ohm, fF)
 
-    def clock(self, n_bits: int) -> None:
-        """clk to the data registers of all bits, at the nodes ck_0, ck_1, ..."""
-        self.routed("clk", "ck", TO_DATA)
-        self.ladder("ck", "ck", n_bits, BIT * per_um(process(self.level).m123, 18), BIT * ROUTED[self.level])
+    def clock(self, n_bits: int, wires: dict[str, float]) -> None:
+        """clk to the control logic at the node ck, and past the data registers of all bits, ck_0, ck_1, ..."""
+        self.routed("clk", "ck", max(_um("clk", wires) - n_bits * BIT, 0) / 2)
+        self.routed("clk", "ck_in", LOCAL)
+        self.ladder("ck_in", "ck", n_bits, BIT * per_um(process(self.level).m123, 18), BIT * ROUTED[self.level])
 
     def source(self, name: str, points: list[tuple[float, float]]) -> None:
         self.add(f"v{name} {name} 0 pwl({' '.join(f'{t:.6g}p {self.vdd * v:.6g}' for t, v in points)})")
+
+
+def _um(net: str, wires: dict[str, float]) -> float:
+    """Length of a net, or of the longest that has the same name but for its number, or LOCAL."""
+    kind = net.rstrip("0123456789")
+    return wires.get(net) or max((um for n, um in wires.items() if n.rstrip("0123456789") == kind != net),
+                                 default=LOCAL)
+
+
+def _routed(um: float, level: str, joints: int = 1) -> tuple[float, float]:
+    """(ohm, fF) of a wire with the joints at one or both ends."""
+    return um * per_um(process(level).m123, 18) + joints * JOINT[level], um * ROUTED[level]
+
+
+def _inside(n: control.Netlist, wires: dict[str, float], level: str) -> dict[str, tuple[float, float]]:
+    """(ohm, fF) of all wires between the cells of a netlist. Where a net has several inputs they are spread over
+    its length, and see half of its resistance."""
+    ends, out = Counter(net for g in n.gates for net in g.nets.values()), {}
+    for net in n.internal():
+        um = _um(net, wires)
+        ohm, _ = _routed(um if ends[net] == 2 else um / 2, level, joints=2)
+        out[net] = ohm, um * ROUTED[level]
+    return out
 
 
 def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list[tuple[float, float]]:
@@ -143,29 +168,31 @@ def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list
 
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
-             memory: dict[int, int], flip: bool) -> None:
+             memory: dict[int, int], flip: bool, wires: dict[str, float]) -> None:
     n_bits, v, extracted = cols // MUX, values(d.level), d.level != "low"
-    bit_slice, local = control.bit_slice(), ROUTED[d.level] * LOCAL
+    bit_slice = control.bit_slice()
     d.add(path.block_spice(d.level), path.cell_spice(d.level),
           *(path.amp_spice(d.level, path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
           SENSE_AMP.spice(), control.spice_cells(logic, bit_slice, extracted=extracted),
-          logic.spice(local), bit_slice.spice(local))
+          *(n.spice(_inside(n, wires, d.level)) for n in (logic, bit_slice)))
 
     # --- control logic and its lines ---------------------------------------------------------
     outputs = [p for p in logic.pins if p.isupper()]
-    d.add(f"xcontrol {' '.join(f'c_{p}' if p in outputs else p for p in logic.pins)} vdd vss control")
+    pins = {"clk": "ck", **{p: f"c_{p}" for p in outputs}}
+    d.add(f"xcontrol {' '.join(pins.get(p, p) for p in logic.pins)} vdd vss control")
     for g in logic.gates:  # start with ACT low, whatever the flip-flops do on their own
         if g.cell.startswith("DFF"):
             d.add(f".ic v(xcontrol.x{g.name}.{control.state_net(g.cell, extracted)})=0")
+    d.add(f".ic v(xcontrol.act)=0 v(xcontrol.actn)={d.vdd}")
     for p in outputs:
-        d.routed(f"c_{p}", p, TO_LINES)
+        d.routed(f"c_{p}", p, _um(p, wires))
         kind = p.rstrip("0123456789").lower()
         d.add(f"cend{p} {p} 0 {v[f'{kind}_end']}f")
         if kind in ("xa", "xb"):
             d.ladder(p, p, rows, v["bl_ohm"], v[kind])
         else:
             d.ladder(p, p, n_bits, MUX * v["wl_ohm"], v[kind])
-    d.clock(n_bits)
+    d.clock(n_bits, wires)
 
     # --- rows. XA and XB arrive from the last row's side ---------------------------------------
     real = (0, rows - 1)
@@ -183,7 +210,9 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
             d.wire(f"wl{r}", f"wl{r}_0", v["wl_lead_ohm"], v["wl_end"] + (cols + 2) * v["wl"])
 
     for b in range(n_bits):
-        d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"D{b}", f"rdl{b}", f"rdlb{b}", f"rd{b}")
+        d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"Dc{b}", f"rdlc{b}", f"rdlbc{b}", f"rd{b}")
+        for a, z, net in ((f"Dc{b}", f"D{b}", "D"), (f"rdl{b}", f"rdlc{b}", "RDL"), (f"rdlb{b}", f"rdlbc{b}", "RDLB")):
+            d.routed(a, z, _um(net, wires))
         d.add(f"crd{b} rd{b} 0 {RD_LOAD}f")
         if b not in bits:  # gates only, on lines that stay at the supply
             for c in range(MUX):
@@ -275,10 +304,12 @@ class _Waves:
 def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
-             hold: float = HOLD, step: float = 1.0, level: str = "nominal") -> Result:
+             hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
+             wires: dict[str, float] = LENGTHS) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
     `memory` is what they hold at the start, by address; `logic` replaces the control logic. `level` picks the
-    wires, one of pex.process.LEVELS."""
+    wires, one of pex.process.LEVELS, and `wires` has the length of each in um. `high` is the part of a cycle that
+    clk is high."""
     n_bits = cols // MUX
     bits = (0, n_bits - 1) if bits is None else bits
     real = (0, rows - 1)
@@ -287,12 +318,12 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
     mask = sum(1 << b for b in bits)
     memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
     d = _Deck(vdd, level)
-    _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip)
+    _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip, wires)
 
     stop = START + len(ops) * cycle + TAIL
     clock = [(0.0, 0.0)]
     for i in range(len(ops)):
-        for t, v in ((START + i * cycle, 1), (START + (i + 0.5) * cycle, 0)):
+        for t, v in ((START + i * cycle, 1), (START + (i + high) * cycle, 0)):
             clock += [(t - SLEW / 2, 1 - v), (t + SLEW / 2, v)]
     d.source("clk", clock)
     d.source("ce", _wave(ops, lambda op: int(op.ce), cycle, setup, hold))
@@ -386,58 +417,101 @@ def _cycle(w: _Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float
     return Cycle(op, output, expected, max(changes, default=None), split, residue)
 
 
+def _input_circuits() -> dict[str, control.Netlist]:
+    """What each kind of input goes through before it no longer matters when it changes, with its last pin or
+    two as output: a register's QN, the line that an address bit selects when it is 1 or 0, and ACT. The cells
+    are those of the control logic."""
+    cell = {net: g.cell for g in control.control(16).gates for p, net in g.nets.items() if p in control.OUTPUTS}
+    register = control.Netlist("register", ("ck", "d", "qn"))
+    register.add(cell["wen"], "qn", "ck", "d")
+    address = control.Netlist("address", ("closed", "wlen", "d", "line1", "line0"))
+    address.add(cell["a2"], "a1", CLK="closed", D="d")
+    address.add(cell["an2"], "a0", "a1")
+    for v in "10":
+        address.add(cell["XA0"], f"line{v}", "wlen", address.add(cell["dec0"], f"dec{v}", f"a{v}", f"a{v}"))
+    start = control.Netlist("start", ("clk", "d", "act"))
+    start.add(cell["en"], "en", CLK="clk", D="d")
+    start.add(cell["set_n"], "set_n", "clk", "en", "VDD")
+    start.add(cell["act"], "act", "set_n", "actn")
+    start.add(cell["actn"], "actn", "act", "VDD")
+    start.add(cell["wlen"], "wlen", "act")
+    start.add(cell["busy"], "busy", "set_n", "actn", "VDD")
+    return {n.name: n for n in (register, address, start)}
+
+
 def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7, step: float = 5.0,
                 level: str = "nominal") -> dict[str, tuple[float, float]]:
     """(setup, hold) of each group of inputs in ps, rounded up to `step`: the closest that data may change
-    before and after the clock edge without the register failing or being more than 3 ps late."""
-    edge, late, n_bits = 300.0, 3.0, cols // MUX
-    offsets = [step * i for i in range(-round(10 / step), round(60 / step) + 1)]
-    n = control.Netlist("plain", ("ck", "d", "qn"))
-    n.add("DFFHQNx1", "qn", "ck", "d")
-    r = control.Netlist("resettable", ("ck", "d", "qn"))
-    r.add("DFFASRHQNx1", "qn", CLK="ck", D="d", RESETn="VDD", SETn="VDD")
+    before and after the clock edge. Nothing may switch more than 3 ps later than with early data or let go of its
+    value, no address line may start to open that should stay closed, and no access may start without ce_in."""
+    edge, late, n_bits, logic = 300.0, 3.0, cols // MUX, control.control(16)
+    offsets = {"setup": [step * i for i in range(-round(10 / step), round(55 / step) + 1)] + [70.0],
+               "hold": [step * i for i in range(round(50 / step) + 1)]}
+    circuits, extracted = _input_circuits(), level != "low"
     d = _Deck(vdd, level)
-    d.add(control.spice_cells(n, r, extracted=level != "low"), n.spice(), r.spice())
-    d.source("clk", [(0, 0), (90, 0), (110, 1), (190, 1), (210, 0), (edge - SLEW / 2, 0), (edge + SLEW / 2, 1)])
-    d.clock(n_bits)
+    d.add(control.spice_cells(logic, *circuits.values(), extracted=extracted),
+          *(n.spice(_inside(n, LENGTHS, level)) for n in (logic, *circuits.values())))
+    first = [(90, 0), (110, 1), (190, 1), (210, 0)]  # an edge that brings the registers into a known state
+    d.source("clk", [(0, 0), *first, (edge - SLEW / 2, 0), (edge + SLEW / 2, 1)])
+    d.source("once", [(0, 0), (edge - SLEW / 2, 0), (edge + SLEW / 2, 1)])
+    d.clock(n_bits, LENGTHS)
     for b in range(n_bits):
-        d.x("plain", f"ck_{b}", "vss", f"load{b}")
-    # copies of the clock without load, so that they can drive as many registers as needed
-    clocks = {"clk": "clk", "near": "ck_0", "far": f"ck_{n_bits - 1}"}
+        d.x("register", f"ck_{b}", "vss", f"load{b}")
+    # The control logic runs one access for the address latches, which close and open with it. All copies get
+    # their clocks without loading them.
+    d.source("ce", [(0, 0), (240, 0), (250, 1)])
+    pins = {"clk": "ck", "ce": "ce"}
+    d.add(f"xcontrol {' '.join(pins.get(p, 'vss' if p.islower() else f'c_{p}') for p in logic.pins)} vdd vss control",
+          f".ic v(xcontrol.act)=0 v(xcontrol.actn)={vdd}")
+    clocks = {"clk": "ck", "once": "once", "near": "ck_0", "far": f"ck_{n_bits - 1}", "closed": "xcontrol.closed",
+              "wlen": "xcontrol.wlen"}
     d.add(*(f"e{name} e{name} 0 {node} 0 1" for name, node in clocks.items()))
-    kinds = {("addr_in, we_in", "plain", "clk"), ("ce_in", "resettable", "clk"),
-             ("wd_in", "plain", "near"), ("wd_in", "plain", "far")}
+    kinds = [("we_in", "register", ("clk",)), ("wd_in", "register", ("near",)), ("wd_in", "register", ("far",)),
+             ("addr_in", "address", ("closed", "wlen")), ("ce_in", "start", ("once",))]
     nodes = {}
-    for new in (0, 1):
-        for i, x in enumerate(offsets):
-            s, h = f"ds{new}_{i}", f"dh{new}_{i}"
-            d.source(s, [(0, 1 - new), (edge - x - SLEW / 2, 1 - new), (edge - x + SLEW / 2, new)])
-            d.source(h, [(0, 1 - new), (edge - 90, 1 - new), (edge - 70, new),
-                         (edge + x - SLEW / 2, new), (edge + x + SLEW / 2, 1 - new)])
-            for k, (_, cell, clock) in enumerate(sorted(kinds)):
-                for what, data in (("setup", s), ("hold", h)):
-                    out = nodes[k, what, new, i] = f"q{k}{what}{new}_{i}"
-                    d.x(cell, f"e{clock}", data, out)
-    names = list(nodes.values())
-    stop = edge + 150
+    for new, what in product((0, 1), offsets):
+        for i, x in enumerate(offsets[what]):
+            net = f"d{what}{new}_{i}"
+            d.source(net, [(0, 1 - new), *(
+                [(edge - x - SLEW / 2, 1 - new), (edge - x + SLEW / 2, new)] if what == "setup" else
+                [(edge - 90, 1 - new), (edge - 70, new), (edge + x - SLEW / 2, new), (edge + x + SLEW / 2, 1 - new)])])
+            for k, (_, circuit, clock) in enumerate(kinds):
+                outs = nodes[k, what, new, i] = [f"q{k}{what}{new}_{i}_{o}" for o in range(1 + (circuit == "address"))]
+                name = d.x(circuit, *(f"e{c}" for c in clock), net, *outs)
+                if circuit == "start":
+                    d.add(f".ic v({name}.act)=0 v({name}.actn)={vdd}")
+    names = [n for outs in nodes.values() for n in outs]
+    stop = edge + 200  # long enough for an address latch or ACT to let go of what it holds
     w = _Waves(ngspice.run("\n".join(d.lines), {"tran": (f"tran 1p {stop}p", [f"v({n})" for n in names])},
-                           corner, timeout=300)["tran"], names)
+                           corner, timeout=600)["tran"], names)
 
     def arrives(key) -> float:
-        node, new = nodes[key], key[2]
-        t = w.crossings(node, vdd / 2, not new, edge, stop)
-        return t[0] if len(t) == 1 and abs(w.at(node, stop) - vdd * (1 - new)) < 0.1 * vdd else float("inf")
+        """When the output has reacted for good, or inf."""
+        k, _, new, _ = key
+        switching, rising, quiet = nodes[key][0], bool(new), None
+        if kinds[k][1] == "register":
+            rising = not new  # QN
+        elif kinds[k][1] == "address":  # line1, line0
+            switching, rising, quiet = nodes[key][1 - new], True, nodes[key][new]
+        elif not new:
+            switching, quiet = None, nodes[key][0]
+        if quiet and max(w.v[quiet][w.index(edge - 60):]) > THRESHOLD:
+            return float("inf")
+        if switching is None:
+            return 0.0
+        there, back = (w.crossings(switching, vdd / 2, r, edge - 60, stop) for r in (rising, not rising))
+        return there[0] if len(there) == 1 and not back else float("inf")
 
     out: dict[str, tuple[float, float]] = {}
-    for k, (name, _, _) in enumerate(sorted(kinds)):
+    for k, (name, _, _) in enumerate(kinds):
         worst = []
         for what in ("setup", "hold"):
             need = []
             for new in (0, 1):
-                limit = arrives((k, "setup", new, len(offsets) - 1)) + late
-                bad = [i for i in range(len(offsets)) if arrives((k, what, new, i)) > limit]
-                need.append(offsets[max(bad) + 1] if bad and max(bad) + 1 < len(offsets) else
-                            float("inf") if bad else offsets[0])
+                limit = arrives((k, "setup", new, len(offsets["setup"]) - 1)) + late
+                x = offsets[what]
+                bad = [i for i in range(len(x)) if arrives((k, what, new, i)) > min(limit, stop)]
+                need.append(x[max(bad) + 1] if bad and max(bad) + 1 < len(x) else float("inf") if bad else x[0])
             worst.append(max(need))
         old = out.get(name, (float("-inf"),) * 2)
         out[name] = (max(old[0], worst[0]), max(old[1], worst[1]))

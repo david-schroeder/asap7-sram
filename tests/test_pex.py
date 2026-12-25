@@ -9,11 +9,13 @@ import klayout.db as kdb
 import pytest
 from conftest import needs_pdk, needs_sim, without
 
-from asap7_sram import array, config, geom, macro, pex
+from asap7_sram import array, config, control, geom, macro, pex
 from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
 from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
 from asap7_sram.pex.values import measure, values
+from asap7_sram.pex.wires import LENGTHS
+from asap7_sram.pex.wires import measure as measure_wires
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
 
@@ -296,3 +298,23 @@ def test_the_constants_for_simulations_are_up_to_date(measured, level):
     assert measured[level] == pytest.approx(values(level), rel=2e-3, abs=1e-5)
     other = LEVELS[LEVELS.index(level) - 1]
     assert measured[level] != pytest.approx(values(other), rel=2e-3, abs=1e-5)
+
+
+@needs_pdk
+def test_every_wire_of_the_control_logic_has_a_length():
+    """After a change to the control logic run `python -m asap7_sram.pex.wires`."""
+    def nets(*netlists):
+        return {net for n in netlists for g in n.gates for net in g.nets.values()}
+
+    assert nets(control.control(16), control.bit_slice()) == LENGTHS.keys()
+    longer = control.Timing(sense=("AND2x2",) * 4)
+    assert nets(control.control(16, longer), control.bit_slice()) - LENGTHS.keys() == {"s3"}
+
+
+@needs_pdk
+@pytest.mark.skipif(shutil.which("openroad") is None, reason="openroad not found")
+def test_the_wire_lengths_are_up_to_date():
+    """Another version of OpenROAD places the cells differently, so only the sum has to be close."""
+    now = measure_wires()
+    assert now.keys() == LENGTHS.keys()
+    assert sum(now.values()) == pytest.approx(sum(LENGTHS.values()), rel=0.15)
