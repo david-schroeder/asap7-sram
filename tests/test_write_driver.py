@@ -69,7 +69,7 @@ def abutted(units):
     for block, x in ((SenseAmp, 0), (WriteDriver, edge)):
         cell = block.build(ly, units)
         c.cell.insert(kdb.CellInstArray(cell.cell_index(), kdb.Trans(kdb.Vector(geom.dbu(x), 0))))
-        for metal in ("m2", "m3", "m4"):
+        for metal in ("m1", "m2", "m3", "m4"):
             li = ly.layer(tech.LAYERS[metal][0], tech.LABEL_DATATYPE)
             for s in cell.shapes(li).each(kdb.Shapes.STexts):
                 c.cell.shapes(li).insert(s.text.moved(geom.dbu(x), 0))
