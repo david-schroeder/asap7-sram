@@ -213,7 +213,7 @@ def cmd_render(args) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="asram", description=__doc__)
     sub = ap.add_subparsers(required=True)
     for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
@@ -261,7 +261,11 @@ def main(argv=None) -> int:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):
             p.add_argument("--vdd", type=float, default=0.7)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
     return args.fn(args)
 
 

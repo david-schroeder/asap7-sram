@@ -43,8 +43,8 @@ STEPS = (2.0, 1.0)  # ps between two points of a simulation at most; both give t
 OPTIONS = ".option klu trtol=7 rshunt=1e15"
 FULL = 0.8  # part of the supply between 10 and 90 %, where a slew counts
 SLEW = FULL * cycles.SLEW  # ps, that of access.py
-# nets between standard cells that somebody looks for: ACT, the register of we, and with banks see banks.py
-HIDDEN = r"ctl_act|ctl_actn|ctl_wen|ctl_bank_clk|ctl_offq|off|bit\d+_line\d"
+# nets between standard cells that somebody looks for: ACT, DONE, the register of we, and with banks see banks.py
+HIDDEN = r"ctl_act|ctl_donen|ctl_actn|ctl_wen|ctl_bank_clk|ctl_offq|off|bit\d+_line\d"
 LOADS, APART = 4, 3.0  # `cut` puts the loads on a net in up to so many places, one more for every so many um
 
 
@@ -63,38 +63,44 @@ class Model:
     cells: int  # bitcells in the layout, with dummies
     fins: tuple[int, int, int]  # of a cell's pull-up, pass-gate and pull-down
     picked: dict[str, int] = field(default_factory=dict)  # further inputs, with the values that pick this array
+    mask: int | None = None  # how many bits of this array share a bit of the write mask, or None without one
 
     @property
     def words(self) -> int:
         return self.rows * MUX
 
     @property
-    def mask(self) -> int:
+    def full(self) -> int:
         """A word with a 1 in every bit that is simulated."""
         return sum(1 << b for b in self.bits)
 
+    @property
+    def masks(self) -> tuple[int, ...]:
+        """The mask bits of the bits that are simulated."""
+        return tuple(sorted({b // self.mask for b in self.bits})) if self.mask else ()
+
     def pins(self) -> dict[str, tuple[str, ...]]:
-        """All inputs but clk and `picked`."""
+        """All inputs but clk and `picked`, of the bits that are simulated."""
+        masks = {"w_mask_in": tuple(self.nodes[f"mask{j}"] for j in self.masks)} if self.mask else {}
         return {"ce_in": ("ce_in",), "we_in": ("we_in",),
                 "addr_in": tuple(f"addr_in[{i}]" for i in range((self.words - 1).bit_length())),
-                "wd_in": tuple(self.nodes[f"wd{b}"] for b in self.bits)}
+                "wd_in": tuple(self.nodes[f"wd{b}"] for b in self.bits), **masks}
 
 
 def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, level: str = "nominal") -> Model:
     """Extract the macro, or `cell` if that is given: a copy with the same names in the same places."""
     if not isinstance(built, MacroLayout):
         raise ValueError(f"{built.cell.name} has several arrays, see assembled.py")
-    return from_extraction(built, pex.extract(layout, cell or built.cell, pex.process(level)))
-
-
-def from_extraction(built: MacroLayout, e: Extraction) -> Model:
     rows, cols, bits = built.plan.rows, built.plan.cols, built.plan.cols // MUX
+    e = pex.extract(layout, cell or built.cell, pex.process(level), hide=lambda found: _unused(found, (0, rows - 1)))
     real = (0, rows - 1)
     net, loads = _network(e, real, cols)
     of = {n: e.net.get(n, n) for n in {*e.net, VDD}} | {VDD: VDD, REST: REST}
     signals = [p for p in built.pins if p not in SUPPLIES]
     small = reduce(net, of, TAU, keep=[*signals, *(d.g for d in loads), *(d.d for d in loads)])
     small.devices += loads
+    left = {*small.g, *small.c, *signals, *IDEAL, *(n for d in small.devices for n in (d.d, d.g, d.s))}
+    of = {n: net for n, net in of.items() if n in left}  # of a million in a large macro
 
     where = {n: e.where[n][1:] for n in e.where}
     find = _Finder(small, of, where)
@@ -110,6 +116,9 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
         for line in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY") for c in range(MUX))):
             nodes[f"{line}_{b}"] = find.gate(line, y)
         nodes[f"D{b}"] = find.gate(f"D{b}", y)
+        if built.mask and b % built.mask == 0:
+            j = b // built.mask
+            nodes |= {f"mask{j}": f"w_mask_in[{j}]", f"WM{j}": find.gate(f"WM{b}", y)}
         for c in range(MUX):
             for i, r in ((0, 0), (4, rows - 1)):
                 q, qb = (find.device("nmos_sram", f"WL{r}", {f"{x}{MUX * b + c}"}) for x in ("BL", "BLB"))
@@ -123,11 +132,15 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
         if r not in real:
             nodes[f"wl{r}_0"] = next(d.g for d in loads if of[d.g] == f"WL{r}")
 
-    hidden = _routed(built, e, [n for n in built.routes if re.fullmatch(HIDDEN, n)])
+    hidden = {n: n for n in ("XA0", "PCHB")} | _routed(built, e, [n for n in built.routes if re.fullmatch(HIDDEN, n)])
     idle = {"ctl_act": 0.0, "ctl_actn": 1.0, "off": 0.0, "ctl_offq": 0.0}
     act = {hidden[n]: v for n, v in idle.items() if n in hidden}
     start = {n: 1.0 for d in small.devices for n in (d.d, d.g, d.s) if of[n].startswith("BL")}
     start |= {n: act[of[n]] for d in small.devices for n in (d.d, d.g, d.s) if of[n] in act}
+    for b in range(bits):  # without a start, the latch after an amplifier can stay between 0 and 1 and draw current
+        latch, = {of[n] for d in find.by_gate[f"RDL{b}"] if d.model.startswith("pmos") for n in (d.d, d.s)
+                  } - {*SUPPLIES, VDD, f"RDLB{b}"}
+        start |= {n: 1.0 for d in small.devices for n in (d.d, d.g, d.s) if of[n] == latch}
 
     def in_logic(d: Device) -> bool:
         x, y = 1000 * d.x, 1000 * d.y
@@ -135,13 +148,25 @@ def from_extraction(built: MacroLayout, e: Extraction) -> Model:
                 or not d.model.endswith("sram") and any(of[n].startswith(("XA", "XB", "WL")) for n in (d.g, d.d, d.s)))
 
     return Model(small, rows, tuple(range(bits)), nodes, amps, start, of, hidden,
-                 frozenset(d.name for d in small.devices if in_logic(d)), *_cells(e))
+                 frozenset(d.name for d in small.devices if in_logic(d)), *_cells(e), mask=built.mask)
+
+
+def _unused(devices: list[tuple[str, str, str, str]], real: tuple[int, ...]) -> set[str]:
+    """The nets inside all cells but those of the real rows. `_network` leaves these cells out."""
+    lines, inside, wanted = re.compile(r"(WL|BLB?)\d+|VDD|VSS"), set(), set()
+    for model, *nets in devices:
+        if model.endswith("sram"):
+            inner = {n for n in nets if not lines.fullmatch(n)}
+            inside |= inner
+            if nets[1] in {f"WL{r}" for r in real} and any(n.startswith("BL") for n in nets):
+                wanted |= inner
+    return inside - wanted
 
 
 def _cells(e: Extraction) -> tuple[int, tuple[int, int, int]]:
     """How many bitcells there are, and their fins."""
     pull_ups = [d for d in e.devices if d.model == "pmos_sram"]
-    gates = [d for d in e.devices if d.model == "nmos_sram" and e.net[d.g].startswith("WL")]
+    gates = [d for d in e.devices if d.model == "nmos_sram" and e.net[d.g] == "WL0" and GROUND not in (d.d, d.s)]
     inner = {e.net[n] for n in (gates[0].d, gates[0].s)}
     pull_down = next(d for d in e.devices if d.model == "nmos_sram" and d not in gates
                      and inner & {e.net[d.d], e.net[d.s]})
@@ -156,7 +181,7 @@ def _network(e: Extraction, real: tuple[int, ...], cols: int) -> tuple[Network, 
     sram = [d for d in e.devices if d.model.endswith("sram")]
     for d in sram:
         gate, ends = e.net[d.g], (e.net[d.d], e.net[d.s])
-        if gate.startswith("WL") and lines & set(ends):
+        if gate.startswith("WL") and lines & set(ends) and GROUND not in ends:
             inner[next(n for n in ends if n not in lines)] = int(gate[2:])
     devices = [d for d in e.devices if not d.model.endswith("sram")]
     off, wordlines = defaultdict(list), defaultdict(list)
@@ -247,15 +272,18 @@ def _routed(built: MacroLayout, e: Extraction, names: list[str]) -> dict[str, st
 
 # --- parts of a macro ----------------------------------------------------------------------------------------
 
-def few(m: Model, bits: tuple[int, ...], inputs: bool = False) -> Model:
+def few(m: Model, bits: tuple[int, ...], inputs: bool = False, drivers: bool = False) -> Model:
     """The same macro with fewer bits, which is much faster to simulate. The others stay as loads on the lines that they
-    share, and so do all wordlines but the two with real cells. With `inputs` the loads on the inputs stay as well.
-    Those on clk always do."""
-    needed = cone(m.network.devices, m.of, {m.of[m.nodes[f"rd{b}"]] for b in bits})
+    share, and so do all wordlines but the two with real cells. With `inputs` the loads on the inputs stay as well, and
+    with `drivers` those of all wordlines. The loads on clk always stay."""
+    rows = [n for n in m.nodes if re.fullmatch(r"wl\d+_0", n)] if drivers else []
+    needed = cone(m.network.devices, m.of, {m.of[m.nodes[n]] for n in (*(f"rd{b}" for b in bits), *rows)})
     devices = [d for d in m.network.devices if {m.of[d.d], m.of[d.s]} & needed]
     wordlines = {f"wl{r}" for r in (0, m.rows - 1)}
     names = [n for n in cycles.probes(m.rows, bits) if not n.startswith("wl") or n.partition("_")[0] in wordlines]
-    nodes = {n: m.nodes[n] for n in (*names, *(f"wd{b}" for b in bits))}
+    names = list(dict.fromkeys(names + rows))
+    masks = [f"mask{j}" for j in replace(m, bits=bits).masks]
+    nodes = {n: m.nodes[n] for n in (*names, *(f"wd{b}" for b in bits), *masks)}
     part = replace(m, bits=bits, nodes=nodes, amps={b: m.amps[b] for b in bits})
     pins = [*m.picked, *(p for group in part.pins().values() for p in group)]
     net = cut(m, devices, [*nodes.values(), "clk", *pins], () if inputs else pins)
@@ -357,7 +385,8 @@ def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, v
     lines = deck(m, vdd, memory, flip)
     values = {"ce_in": [lambda op: int(op.ce)], "we_in": [lambda op: int(op.we)],
               "addr_in": [lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())],
-              "wd_in": [lambda op, b=b: op.data >> b & 1 for b in m.bits]}
+              "wd_in": [lambda op, b=b: op.data >> b & 1 for b in m.bits],
+              "w_mask_in": [lambda op, j=j: op.mask >> j & 1 for j in m.masks]}
     lines.append(source("clk", cycles.clock(len(ops), cycle, high, clk_slew / FULL, first), vdd))
     for name, pins in m.pins().items():
         before, after = (x[name] if isinstance(x, dict) else x for x in (setup, hold))
@@ -374,7 +403,7 @@ def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, v
     currents["i(vdd)"] = "i(vdd)"
     w = transient(lines, vectors | currents, stop, corner, temperature)
     w.v |= {n: [-x for x in w.v[n]] for n in currents}  # ngspice counts the current into a source
-    return cycles.judge(w, ops, cycle, m.rows, m.bits, memory, vdd, stop, first), w
+    return cycles.judge(w, ops, cycle, m.rows, m.bits, memory, vdd, stop, first, m.mask), w
 
 
 def first_edge(clk_slew: float = SLEW, slew: float = SLEW) -> float:

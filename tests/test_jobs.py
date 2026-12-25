@@ -9,7 +9,8 @@ from asap7_sram.characterized.jobs import Jobs
 def test_the_lowest_rank_goes_first():
     jobs, go, order = Jobs(1, lambda text: None), threading.Event(), []
     started = jobs.submit((0,), "blocks the only worker", go.wait)
-    waiting = [jobs.submit(rank, str(rank), order.append, rank) for rank in ((1, True), (0, True), (1, False), (0, False))]
+    ranks = (1, True), (0, True), (1, False), (0, False)
+    waiting = [jobs.submit(rank, str(rank), order.append, rank) for rank in ranks]
     go.set()
     for f in (started, *waiting):
         f.result(5)

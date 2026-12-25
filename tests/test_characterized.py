@@ -18,14 +18,17 @@ from asap7_sram.sim.characterize import CONSTRAINT_SLEWS, CORNERS, LOAD, SLEWS
 pytestmark = [needs_pdk, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
               pytest.mark.skipif(not tables.available(), reason="capacitance tables not found, set ORFS")]
 AT = CONSTRAINT_SLEWS.index(80.0)
-INPUTS = views.INPUTS
 
 
 @pytest.fixture(scope="module", params=sorted(p.stem for p in characterized.FOLDER.glob("*.json")))
 def macro(request):
-    words, bits = map(int, re.findall(r"\d+", request.param))
+    """As `asram macro` builds it, by its name."""
+    words, bits, _, mask = re.fullmatch(r"asram_(\d+)x(\d+)(_m(\d+))?", request.param).groups()
     ly = geom.new_layout()
-    return ly, cli._build_macro(ly, Namespace(cell="111", words=words, bits=bits, rows=None, cols=None, lvt=False))
+    args = cli.parser().parse_args(["macro", "--words", words, "--bits", bits, *(["--mask", mask] if mask else [])])
+    built = cli._build_macro(ly, args)
+    assert built.cell.name == request.param
+    return ly, built
 
 
 @pytest.fixture(scope="module")
@@ -123,7 +126,7 @@ def test_margins_and_slow_wires_are_as_described(macro, results):
         assert slow / nominal == pytest.approx(1.15, abs=0.015), corner
         assert characterized.CONSTRAINT >= characterize.SPARE
         for kind in ("setup", "hold"):
-            for pin in INPUTS:
+            for pin in r["setup"]:
                 nominal, slow = r["checks"][f"{kind} of {pin}, slow wires"]
                 more = 16 if large and (kind, pin) == ("hold", "wd_in") else characterized.CONSTRAINT
                 assert slow < nominal + more, (corner, kind, pin)
@@ -152,7 +155,7 @@ def test_macro_works_with_the_times_in_the_views(macro, described, results):
     def run(process: str, level: str, less: str, place: str) -> tuple[bool, float, cycles.Result]:
         c, t = next(c for c in CORNERS if c.process == process), described[process].timing
         times = {kind: {n: 1000 * t.constraint(kind, n)[AT][AT] - (characterized.CONSTRAINT + 15) * (less == kind)
-                        for n in INPUTS} for kind in ("setup", "hold")}
+                        for n in t.setup} for kind in ("setup", "hold")}
         if level == "high":
             checks = results[process]["checks"]
             times = {kind: {n: max(x, checks[f"{kind} of {n}, slow wires"][1]) for n, x in of.items()}

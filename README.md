@@ -80,7 +80,8 @@ The numbers in this table are those of the 64 × 8 macro before its control logi
 | Leakage | 0.41 µW | 0.07 µW | 0.09 µW | 129 µW |
 | Capacitance of clk / other inputs, at most | 7.5 / 1.2 fF | 7.8 / 1.2 fF | 8.4 / 1.2 fF | 25 / 5 fF |
 
-Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs. The times contain the margins
+Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs. A write mask, `w_mask_in`, has
+its own setup and hold times, energy and capacitance. The times contain the margins
 at the top of `characterized/__init__.py`: 5 % on delays and cycles, and 12 ps on setup and hold times. The 5 % are a
 judgement, meant to cover the error of the extraction and of the simulation. Wires are nominal, as in the libraries of
 the standard cells. With the slowest wires that the PDK can be read to have, an access takes 14 % (SS) to 16 % (FF)

@@ -12,11 +12,14 @@ none more than LATE later or earlier, and no line that should stay closed gets m
 drive. What is watched
   * addr_in, all bits of which change together: the first and the last wordline, which are selected in turn, and the
     select lines of the read mux that belong to them. If a bit is late or wrong, the selected ones notice
-  * ce_in: the latch ACT that starts an access. The rest of the access only follows it. With banks also whether the
-    flip-flop gets a clock that keeps if this bank was the last one read, and what it keeps
-  * PICKED, the address bits that pick the bank: ACT and that flip-flop. They change between this bank and the one with
-    the opposite of every bit
-  * we_in, wd_in: the output of their register, and for wd_in the inverter after it
+  * ce_in: the latch ACT and what it does together with SET, which comes before it: a line of the first decoder, XA0,
+    and the precharge. The rest of the access only follows these. SET itself may fall at any time when ACT is there.
+    With banks that depends on ce, and so does how soon ACT falls after DONE if clk is still high then. Both times are
+    fine, so the last edges of these lines may move, but DONE may not. With banks also whether the flip-flop gets a
+    clock that keeps if this bank was the last one read, and what it keeps
+  * PICKED, the address bits that pick the bank: the same, but for that clock. They change between this bank and the one
+    with the opposite of every bit
+  * we_in, wd_in, w_mask_in: the output of their register, and for the last two the inverter after it
 The first cycle of a run only counts as a start, because a register can wake up with either value or between them. The
 others go from safe to risky, and only those before the first that fails count. So it does not matter that a failure can
 confuse the cycles after it.
@@ -35,6 +38,7 @@ POINTS = 2  # times tried in one simulation, each for a rising and a falling inp
 # 2 n + 3 cycles and makes the gap n + 1 times smaller, and that is fastest with 2
 WRONG = 100.0  # ps for which an input is wrong before its setup time, when a hold time is searched for
 PICKED = "bank"
+ACCESS = "ctl_act", "ctl_donen", "XA0", "PCHB"  # each has an edge when an access starts, or ends for DONE, and one back
 SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
 
 
@@ -47,6 +51,7 @@ class Front:
     still: dict[str, int]  # other pins that are connected, and their values
     inverted: tuple[str, ...]  # pins that are 0 when the input is 1
     start: dict[str, float]
+    back: frozenset[str]  # watched nodes whose last edge in a cycle may move
 
 
 def front(m: Model, name: str, apart: bool = False) -> Front:
@@ -58,8 +63,10 @@ def front(m: Model, name: str, apart: bool = False) -> Front:
         watched = tuple(m.nodes[n] for n in ("wl0_0", f"wl{m.rows - 1}_0", "YB0_0", f"YB{MUX - 1}_0"))
     elif name == "wd_in":
         watched = tuple(m.nodes[f"D{b}"] for b in m.bits)
+    elif name == "w_mask_in":
+        watched = tuple(m.nodes[f"WM{j}"] for j in m.masks)
     else:
-        nets = {"we_in": ("ctl_wen",), "ce_in": ("ctl_act", "ctl_bank_clk", "off"), PICKED: ("ctl_act", "off")}[name]
+        nets = {"we_in": ("ctl_wen",), "ce_in": (*ACCESS, "ctl_bank_clk", "off"), PICKED: (*ACCESS, "off")}[name]
         watched = tuple(gate(m.hidden[n]) for n in nets if n in m.hidden)
     pins = m.pins() | {PICKED: tuple(m.picked)}
     tested = dict(zip(pins[name], ((p,) for p in pins[name]))) if apart else {name: pins[name]}
@@ -74,7 +81,8 @@ def front(m: Model, name: str, apart: bool = False) -> Front:
     net = extracted.cut(m, devices, [*watched, *pins[name], "clk", *still], still)
     nodes = {n for d in net.devices for n in (d.d, d.g, d.s)}
     inverted = tuple(p for p, value in m.picked.items() if not value)
-    return Front(net, tested, seen, still, inverted, {n: v for n, v in m.start.items() if n in nodes})
+    back = frozenset(gate(m.hidden[n]) for n in ACCESS) if name in ("ce_in", PICKED) else frozenset()
+    return Front(net, tested, seen, still, inverted, {n: v for n, v in m.start.items() if n in nodes}, back)
 
 
 def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float]], corner: str, vdd: float,
@@ -119,7 +127,9 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
             a, b = w.index(first + i * cycle - SETTLE), w.index(first + (i + 1) * cycle - SETTLE)
             piece = w.v[node][a:b]
             return not got and max(piece) - piece[0] < cycles.THRESHOLD > piece[0] - min(piece)
-        return len(want) == len(got) and all(a[0] == b[0] and abs(a[1] - b[1]) <= LATE for a, b in zip(want, got))
+        fixed = len(want) - (node in f.back)
+        return (len(want) == len(got) and all(a[0] == b[0] for a, b in zip(want, got))
+                and all(abs(a[1] - b[1]) <= LATE for a, b in zip(want[:fixed], got)))
 
     for name in offsets:
         if not any(events(n, i) for n in f.watched[name] for i in (1, 2)):
