@@ -194,9 +194,11 @@ def _change(points: list[tuple[float, float]], t: float, level: int, slew: float
 
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
-             memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool) -> None:
+             memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool,
+             bit_slice: control.Netlist | None = None) -> None:
+    """The array of a macro. A `bit_slice` of banks.py has further pins; `off` is one node, the others one per bit."""
     n_bits, v, extracted = cols // MUX, values(d.level), d.level != "low"
-    bit_slice = control.bit_slice(lvt)
+    bit_slice = bit_slice or control.bit_slice(lvt)
     d.add(path.block_spice(d.level), path.cell_spice(d.level),
           *(path.amp_spice(d.level, path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
           SENSE_AMP.spice(), control.spice_cells(logic, bit_slice, extracted=extracted),
@@ -242,10 +244,12 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
             d.wire(f"wl{r}", f"wl{r}_0", v["wl_lead_ohm"], v["wl_end"] + (cols + 2) * v["wl"])
 
     for b in range(n_bits):
-        d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"Dc{b}", f"rdlc{b}", f"rdlbc{b}", f"rd{b}")
+        d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"Dc{b}", f"rdlc{b}", f"rdlbc{b}",
+            *(p if p == "off" else f"{p}{b}" for p in bit_slice.pins[5:]))
         for a, z, net in ((f"Dc{b}", f"D{b}", "D"), (f"rdl{b}", f"rdlc{b}", "RDL"), (f"rdlb{b}", f"rdlbc{b}", "RDLB")):
             d.routed(a, z, _um(net, wires))
-        d.add(f"crd{b} rd{b} 0 {RD_LOAD}f")
+        if "rd" in bit_slice.pins:
+            d.add(f"crd{b} rd{b} 0 {RD_LOAD}f")
         if b not in bits:  # gates only, on lines that stay at the supply
             for c in range(MUX):
                 d.x("precharge", "vdd", "vdd", f"PCHB_{b}")

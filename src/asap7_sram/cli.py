@@ -90,12 +90,14 @@ def cmd_datapath(args) -> int:
 
 
 def _build_macro(layout, args) -> macro_layout.MacroLayout | assembly.Assembly:
-    words, bits, count = args.words, args.bits, None
     if args.rows or args.cols:
-        words, bits, count = (args.rows or 16) * MUX, (args.cols or 32) // MUX, 1
+        words, bits, split = (args.rows or 16) * MUX, (args.cols or 32) // MUX, (1, 1)
+    else:
+        words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
+    number, count = split
     folder = config.BUILD / "openroad" / f"{words}x{bits}"  # of its own, so that several can be built at once
-    timing = control.timing(words // MUX)
-    return assembly.build(layout, BITCELLS[args.cell], words, bits, timing, folder, args.lvt, count)
+    timing = control.timing(words // MUX // number)
+    return assembly.build(layout, BITCELLS[args.cell], words, bits, timing, folder, args.lvt, count, number)
 
 
 def cmd_macro(args) -> int:

@@ -51,9 +51,9 @@ from .verify import lvs
 SUFFIX = {"rvt": "_ASAP7_75t_R", "lvt": "_ASAP7_75t_L"}  # of the cells in each library
 # Nets that lie between clk and the wordline or between SAE and rd_out. A faster cell there makes a read faster,
 # while one in the delay chain would only shorten the time that the bitlines get.
-CRITICAL = {"set_n", "act", "actn", "wlen", "XA", "busy", "PCHB", "saen", "SAE", "q", "qn", "rd"}
+CRITICAL = {"set_n", "act", "actn", "wlen", "XA", "busy", "PCHB", "saen", "SAE", "q", "qn", "rd", "found", "line"}
 _SUPPLIES = ("VDD", "VSS")
-OUTPUTS = ("Y", "Q", "QN", "H")  # pins of the cells
+OUTPUTS = ("Y", "Q", "QN", "H", "GCLK")  # pins of the cells
 
 
 @cache
@@ -246,9 +246,10 @@ def _decode(n: Netlist, name: str, address: list[tuple[str, str]], cells: dict[i
             for v in range(1 << len(address))]
 
 
-def control(rows: int, timing: Timing = Timing(), lvt: bool = False) -> Netlist:
+def control(rows: int, timing: Timing = Timing(), lvt: bool = False, latched: bool = True) -> Netlist:
     """Everything that exists once per array, up to the lines that run into the array's blocks. Sized for
-    16 rows and 32 columns."""
+    16 rows and 32 columns. With `latched` off there is no latch for ce, and `again` also keeps an access from starting
+    that ce asks for after the edge. That leaves banks.py time for a gate before ce."""
     lines = predecode(rows)
     row_bits = [n.bit_length() - 1 for n in lines]
     col_bits = MUX.bit_length() - 1
@@ -265,17 +266,17 @@ def control(rows: int, timing: Timing = Timing(), lvt: bool = False) -> Netlist:
     for i in range(count):
         n.add("DLLx1", f"a{i}", CLK=closed[i * len(closed) // count], D=f"addr{i}")
         address.append((f"a{i}", n.add("INVx2", f"an{i}", f"a{i}")))
-    n.add("DLLx3", "en", CLK="clk", D="ce")
+    start = n.add("DLLx3", "en", CLK="clk", D="ce") if latched else "ce"
     n.add("DFFHQNx1", "wen", "clk", "we")
     n.add("INVx1", "wq", "wen")
 
     # ACT, and the chain that ends it
     n.part = "timing"
-    n.add("NAND3x2", "set_n", "clk", "en", "again")
+    n.add("NAND3x2", "set_n", "clk", start, "again")
     n.add("NAND2x2", "act", "set_n", "actn")
     n.add("NAND2xp5", "actn", "act", "donen")
     n.add("BUFx8", "wlen", "act")
-    n.add("NAND2xp5", "ended", "donen", "again")
+    n.add(*(("NAND2xp5", "ended", "donen", "again") if latched else ("NAND3xp33", "ended", "donen", "again", start)))
     n.add("NAND2xp5", "again", "ended", "clk")
     for net in closed:  # the address latches
         n.add("OR2x2", net, "act", "clk")

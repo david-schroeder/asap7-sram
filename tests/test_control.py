@@ -31,16 +31,17 @@ SHORT = [Op(FAR, ONE, we=True), Op(FAR), Op(NEAR)]
 # --- gate level ----------------------------------------------------------------------------------
 
 def settle(n: control.Netlist, v: dict[str, int], hold: tuple[str, ...] = ()) -> dict[str, int]:
-    """Values of all nets once nothing changes any more. `v` has those at the start, with new inputs. Flip-flops
-    and the nets in `hold` keep theirs."""
+    """Values of all nets once nothing changes any more. `v` has those at the start, with new inputs. Flip-flops, gated
+    clocks and the nets in `hold` keep theirs."""
     v, gates = dict(v), []
     for g in n.gates:
-        kind = re.match(r"HB|BUF|INV|AND|NAND|OR|DFF|DLL", g.cell).group()
+        kind = re.match(r"HB|BUF|INV|AND|NAND|OR|NOR|DFF|DLL|ICG", g.cell).group()
         nets = {pin: net for pin, net in g.nets.items() if pin not in control.OUTPUTS}
         out = next(net for pin, net in g.nets.items() if pin in control.OUTPUTS)
-        if kind != "DFF" and out not in hold:
+        if kind not in ("DFF", "ICG") and out not in hold:
             closed = nets.pop("CLK") if kind == "DLL" else None
-            gates.append((out, any if kind == "OR" else all, list(nets.values()), kind in ("INV", "NAND"), closed))
+            gates.append((out, any if kind in ("OR", "NOR") else all, list(nets.values()), kind in ("INV", "NAND", "NOR"),
+                          closed))
     for _ in range(100):
         before = dict(v)
         for out, combine, inputs, inverted, closed in gates:
