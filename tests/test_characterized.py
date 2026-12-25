@@ -10,7 +10,7 @@ from asap7_sram import characterized, geom, macro_layout, views
 from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
-from asap7_sram.sim import access, characterize, extracted
+from asap7_sram.sim import access, characterize, constraints, extracted
 from asap7_sram.sim.characterize import CONSTRAINT_SLEWS, CORNERS, LOAD, SLEWS
 
 pytestmark = [needs_pdk, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
@@ -71,6 +71,21 @@ def test_views_have_no_made_up_numbers(macro, described, tmp_path):
     assert not any("MADE" in p.name or "Made up" in p.read_text() for p in files)
 
 
+def test_search_finds_the_shortest_time_that_works(monkeypatch):
+    """Or says that there is none in its range, instead of returning where it started."""
+    monkeypatch.setattr(constraints, "front", lambda m, names: None)
+
+    def search(shortest: float) -> float:
+        monkeypatch.setattr(constraints, "_run", lambda f, kind, offsets, *_: {
+            n: [i == 0 or x >= shortest for i, x in enumerate(xs)] for n, xs in offsets.items()})
+        return constraints.search(None, ("we_in",), "setup", "TT", 0.7, 25, 80, 80, 600)["we_in"]
+
+    assert 20 <= search(20) <= 20 + constraints.STEP
+    for shortest, complaint in ((1000, "where the search starts"), (-1000, "still works")):
+        with pytest.raises(RuntimeError, match=complaint):
+            search(shortest)
+
+
 def test_corners_are_in_order(results):
     ss, tt, ff = (results[c.process] for c in CORNERS)
     for a, b in ((ss, tt), (tt, ff)):
@@ -112,7 +127,7 @@ def test_macro_works_with_the_times_in_the_views(macro, described):
 
     cases = [*((c.process, "high", "") for c in CORNERS), ("TT", "nominal", ""),
              *(("TT", "nominal", less) for less in ("setup", "hold", "period"))]
-    with ThreadPoolExecutor(len(cases)) as pool:
+    with ThreadPoolExecutor(characterized.JOBS) as pool:
         found = dict(zip(cases, pool.map(lambda case: run(*case), cases)))
     for case, (r, promised) in found.items():
         slowest = max((c.delay for c in r.cycles[1:] if c.delay), default=0.0)

@@ -12,8 +12,9 @@ than access.THRESHOLD of gate drive. What is watched
   * addr_in: all wordlines and the select lines of the read mux
   * ce_in: the same, and the latch ACT that starts an access. Its other value must start nothing
   * we_in, wd_in: the output of their register, and for wd_in the inverter after it
-The cycles of a run go from safe to risky, and only those before the first that fails count. So it does not matter
-that a failure can confuse the cycles after it.
+The first cycle of a run only counts as a start, because a register can wake up with either value or between them. The
+others go from safe to risky, and only those before the first that fails count. So it does not matter that a failure can
+confuse the cycles after it.
 """
 import math
 from collections import defaultdict
@@ -28,7 +29,7 @@ from .extracted import FULL, TAU, VDD, Model
 LATE = 3.0  # ps
 STEP = 2.0  # ps, how finely a time is searched for
 POINTS = 2  # times tried in one simulation, each for a rising and a falling input. A simulation with n of them takes
-# 2 (n + 1) cycles and makes the gap n + 1 times smaller, and that is fastest with 2
+# 2 n + 3 cycles and makes the gap n + 1 times smaller, and that is fastest with 2
 GROUPS = (("we_in", "wd_in"), ("addr_in",), ("ce_in",))  # tested together. Without ce_in the address does nothing
 LOADS = 4  # for each net and model
 SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
@@ -102,7 +103,8 @@ def _cone(devices: list[Device], of: dict[str, str], nets: set[str]) -> set[str]
 def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd: float, temperature: float,
          clk_slew: float, slew: float, cycle: float) -> dict[str, list[bool]]:
     """Whether each of the offsets works, for the inputs that are given. The first must be a safe one."""
-    count = 2 * len(next(iter(offsets.values())))
+    pairs = range(len(next(iter(offsets.values()))))
+    count = 1 + 2 * len(pairs)
     first = extracted.START + 1.25 * max(clk_slew, slew) + max(x for xs in offsets.values() for x in xs)
     clock = access._clock(count, cycle, 0.5, clk_slew / FULL, first)
     stop = first + count * cycle
@@ -115,7 +117,7 @@ def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd:
         if name not in offsets:
             points = [(0.0, int(name == "ce_in"))]  # an access in every cycle
         for i in range(count if name in offsets else 0):
-            x = offsets[name][i // 2]
+            x = offsets[name][max(i - 1, 0) // 2]
             t = first + i * cycle + (x if kind == "hold" else -x)
             points += [(t - slew / FULL / 2, level), (t + slew / FULL / 2, 1 - level)]
             level = 1 - level
@@ -130,7 +132,7 @@ def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd:
                        for t in w.crossings(node, vdd / 2, rising, *span)), key=lambda e: e[1])
 
     def same(node: str, i: int) -> bool:
-        want, got = events(node, i % 2), events(node, i)
+        want, got = events(node, 2 - i % 2), events(node, i)
         if not want:
             a, b = w.index(first + i * cycle - SETTLE), w.index(first + (i + 1) * cycle - SETTLE)
             piece = w.v[node][a:b]
@@ -138,9 +140,9 @@ def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd:
         return len(want) == len(got) and all(a[0] == b[0] and abs(a[1] - b[1]) <= LATE for a, b in zip(want, got))
 
     for name in offsets:
-        if not any(events(n, i) for n in f.watched[name] for i in (0, 1)):
+        if not any(events(n, i) for n in f.watched[name] for i in (1, 2)):
             raise RuntimeError(f"nothing happens after {name}, so its times cannot be found")
-    return {name: [all(same(n, i) for n in f.watched[name] for i in (2 * k, 2 * k + 1)) for k in range(count // 2)]
+    return {name: [all(same(n, i) for n in f.watched[name] for i in (2 * k + 1, 2 * k + 2)) for k in pairs]
             for name in offsets}
 
 
@@ -164,4 +166,6 @@ def search(m: Model, names: tuple[str, ...], kind: str, corner: str, vdd: float,
             good[n], bad[n] = xs[fails - 1], xs[fails]
     if any(bad[n] == risky for n in names):
         raise RuntimeError(f"an input still works with a {kind} time of {risky} ps")
+    if any(good[n] == safe for n in names):
+        raise RuntimeError(f"an input only works with a {kind} time of {safe} ps, where the search starts")
     return good

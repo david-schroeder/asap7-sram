@@ -24,7 +24,7 @@ from ..verify import lvs
 from .jobs import Jobs, digest
 
 FOLDER = Path(__file__).parent
-JOBS = 6  # simulations at a time, each with up to @MB@ of memory
+JOBS = 6  # simulations at a time, each with up to 90 MB of memory, and 550 MB for the rest
 
 # --- margins ------------------------------------------------------------------------------------------------
 # Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
