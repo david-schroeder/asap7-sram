@@ -21,7 +21,8 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | The same for 256 words | 303 ps at TT, 356 ps at SS, 264 ps at FF for one array of 64 × 60, without the wires between the arrays; with `--rvt` 344, 408 and 296 ps |
 | The same for 512 words | 357 ps at TT, 422 ps at SS, 308 ps at FF for one array of 128 × 72; with `--rvt` 394, 470 and 338 ps |
 | The same with banks | 314 ps at TT, 369 ps at SS, 273 ps at FF for 512 × 32, 331, 390 and 288 ps for 1024 × 32, and 393, 463 and 342 ps for 2048 × 32, from the pin for clk on; with `--rvt` 359, 380 and 443 ps at TT |
-| Shortest cycle | 285 ps at TT, 340 ps at SS, 240 ps at FF, 0.7 V; 365, 420 and 325 ps for one array of 64 × 60, 425, 480 and 385 ps for 128 × 72 |
+| Shortest cycle | 295 ps at TT, 355 ps at SS, 250 ps at FF, 0.7 V, with less than 20 mV left of the access before; 365, 420 and 325 ps for one array of 64 × 60, 425, 480 and 385 ps for 128 × 72 |
+| Setup of the address | 43 ps at TT for 64 × 4, without margin. The read mux follows the two column bits before the clock edge, so they need more than in earlier versions, and more in larger arrays |
 | Leakage | 72 nA at TT for the control logic and output latches of 64 × 8, 22 nA with `--rvt`; without the array and the circuits next to it |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
