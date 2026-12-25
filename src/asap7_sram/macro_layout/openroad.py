@@ -22,7 +22,7 @@ from .floorplan import CPP, TAP, CellRow, Floorplan, Rect
 
 TRACK = 36  # pitch of M1 to M3
 M3_OFFSET = 27  # on the lines that come out of the sense amplifiers
-THREADS = 8  # the result does not depend on it
+THREADS = 8  # for the router, whose result does not depend on it. That of the placer does, so it gets only one
 _UNITS = 4  # per nm
 _HALF = {"m2": 9, "m3": 9, "m4": 12}  # half the width of a wire
 _VIAS = {"V12": {"m1": (9, 9), "v1": (9, 9), "m2": (14, 9)},  # half width and height; for M1 see stdcells.py
@@ -136,13 +136,13 @@ def _tool() -> str | None:
     return shutil.which(os.environ.get("OPENROAD") or "openroad")
 
 
-def _run(folder: Path, name: str, script: str) -> None:
+def _run(folder: Path, name: str, script: str, threads: int) -> None:
     if (tool := _tool()) is None:
         raise FileNotFoundError("openroad not found; put it on PATH or set OPENROAD")
     (folder / f"{name}.tcl").write_text(script)
     log = folder / f"{name}.log"
     with log.open("w") as out:
-        code = subprocess.run([tool, "-exit", "-no_splash", "-no_init", "-threads", str(THREADS), f"{name}.tcl"],
+        code = subprocess.run([tool, "-exit", "-no_splash", "-no_init", "-threads", str(threads), f"{name}.tcl"],
                               cwd=folder, stdout=out, stderr=subprocess.STDOUT).returncode
     text = log.read_text()
     if errors := [line for line in text.splitlines() if line.startswith(_NO_ROOM)]:
@@ -164,7 +164,7 @@ detailed_placement
 improve_placement -random_seed {seed}
 optimize_mirroring
 write_def placed.def
-""")
+""", threads=1)
     index = {row.y: k for k, row in enumerate(plan.cell_rows)}
     out = dict(fixed)
     for name, x, y, orient in re.findall(r"^\s*- (\S+) \S+ .*?\+ PLACED \( (\d+) (\d+) \) (\w+)",
@@ -189,7 +189,7 @@ set_routing_layers -signal M2-M4
 global_route -allow_congestion -guide_file route.guide
 detailed_route -droute_end_iter {iterations} -output_drc drc.rpt
 write_def routed.def
-""")
+""", threads=THREADS)
     if bad := re.findall(r"violation type: (.*)", (folder / "drc.rpt").read_text()):
         raise NoRoom(f"{len(bad)} places are left where wires are too close, see {folder / 'drc.rpt'}")
     return _read_routes((folder / "routed.def").read_text())

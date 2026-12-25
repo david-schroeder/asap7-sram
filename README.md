@@ -4,7 +4,7 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
-is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 246 ps from clock to output
+is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 250 ps from clock to output
 at TT and 0.7 V. The timing and power in its views are still made up and marked so. Do not use it in a design.
 
 | | |
@@ -16,11 +16,11 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 128 × 72 |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm. DRC clean, and LVS matches |
 | More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 35.4 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.7 µm. DRC clean, and LVS matches |
-| Clock to output | 249 ps at TT, 298 ps at SS, 212 ps at FF, 0.7 V |
+| Clock to output | 250 ps at TT, 299 ps at SS, 214 ps at FF, 0.7 V |
 | The same for 256 words | 333 ps at TT, 395 ps at SS, 287 ps at FF for one array of 64 × 60, without the wires between the arrays; 308, 362 and 268 ps with `--lvt` |
 | The same for 512 words | 418 ps at TT, 494 ps at SS, 363 ps at FF for one array of 128 × 72; 392, 460 and 342 ps with `--lvt` |
 | The same with banks | 356 ps at TT, 423 ps at SS, 307 ps at FF for 512 × 32, 381, 455 and 328 ps for 1024 × 32, and 459, 549 and 396 ps for 2048 × 32, from the pin for clk on |
-| Shortest cycle | 330 ps at TT, 395 ps at SS, 280 ps at FF, 0.7 V |
+| Shortest cycle | 320 ps at TT, 380 ps at SS, 270 ps at FF, 0.7 V |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |

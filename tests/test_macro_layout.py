@@ -74,6 +74,8 @@ def test_timing_reaches_the_layout():
 
 
 def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
+    """Also with another number of threads for the router. The placer always has one: in the nearly full rows of the
+    next test it found room for all cells with 8 threads, and not with one."""
     monkeypatch.setattr(openroad, "THREADS", 1)
     files = [geom.write_gds(ly, built.cell, tmp_path / name).read_bytes()
              for name, (ly, built) in {"a.gds": small[:2], "b.gds": build(16, 8)}.items()]

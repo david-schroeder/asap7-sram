@@ -226,7 +226,7 @@ class Timing:
     sense: tuple[str, ...] = ("AND2x2",)  # WLEN to SENSE: the bitlines need time
     amplify: tuple[str, ...] = ("HB1xp67",)  # SENSE to AMPLIFY: the read mux has to be off first
     write: tuple[str, ...] = ("AND2x2",) * 3  # SENSE to DONE: a write needs time, and so do the output latches
-    hold: tuple[str, ...] = ("HB1xp67",)  # end of WLEN to HOLD: the wordline has to be off first
+    hold: tuple[str, ...] = ("AND2x2",)  # end of WLEN to HOLD: the wordline has to be off first
 
 
 # What depends on the size of the array, by the most rows, for up to 32, 48, 60 and 72 columns.
@@ -250,7 +250,8 @@ def timing(rows: int, cols: int = 72) -> Timing:
     """The shortest delays that an array of this size can do with."""
     sense, amplify = (tuple(_LINKS[k] for k in chain) for chain in _by_size(_CHAINS, rows, cols).split())
     write = ("AND2x2",) * (4 if rows > 64 else 3)
-    hold = "HB3xp67" if rows > 64 else "HB2xp67" if cols > 48 else "HB1xp67"
+    # With LVT cells, at FF and 0.77 V, the precharge starts 4 to 14 ps after the last line that has to be off by then
+    hold = "HB3xp67" if rows > 64 else "HB1xp67" if cols > 48 else "AND2x2"
     return Timing(sense, amplify, write, (hold,))
 
 
