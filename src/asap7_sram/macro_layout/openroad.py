@@ -94,6 +94,11 @@ END M4
 class Net:
     ends: list[tuple[str, str]] = field(default_factory=list)  # (cell instance, pin)
     pin: tuple[str, Rect] | None = None  # metal and shape at which the net leaves the cells
+    more: list[tuple[str, Rect]] = field(default_factory=list)  # further lines of the data path on this net
+
+    def pins(self, name: str) -> dict[str, tuple[str, Rect]]:
+        """All of them, by names for the router."""
+        return {f"{name}{f'__{k}' * (k > 0)}": p for k, p in enumerate([self.pin, *self.more] if self.pin else [])}
 
 
 @dataclass(frozen=True)
@@ -172,7 +177,8 @@ write_def placed.def
 
 def route(folder: Path, plan: Floorplan, cells: dict[str, str], nets: dict[str, Net], sites: dict[str, Site],
           supplies: Iterable[tuple[str, str, Rect]], iterations: int) -> dict[str, Wire]:
-    """Wires between the cells and the pins. `supplies` are shapes (net, metal, rectangle) in the way."""
+    """Wires between the cells and the pins. `supplies` are shapes (net, metal, rectangle) in the way: those of the
+    supplies and of nets that are finished."""
     _write_lef(folder, cells)
     _write_def(folder / "route.def", plan, cells, nets, sites, supplies)
     (folder / "drc.rpt").unlink(missing_ok=True)
@@ -243,9 +249,19 @@ def _blockages(plan: Floorplan, nets: dict[str, Net]) -> list[str]:
     out = [f"- LAYER M1 RECT ( {b.left} {b.bottom} ) ( {b.right} {b.top} ) ;"
            for b in (p.bbox() for p in between.decompose_trapezoids_to_region().each())]
     out += [f"- LAYER M4 RECT {_point(x0, y0)} {_point(x1, y1)} ;" for x0, y0, x1, y1 in plan.crossings]
+    # On M4 also nothing where lines of the data path end, because the router keeps away from corners of a blockage
+    ends = kdb.Region([kdb.Box(*map(_units, n.pin[1])) for n in nets.values() if n.pin and n.pin[0] == "m4"])
+    ends = ends.interacting(kdb.Region([kdb.Box(*map(_units, b)) for b in plan.blocks()]))
+    if ends:
+        box = ends.bbox()
+        ends = kdb.Region([kdb.Box(box.left, b.bottom, box.right, b.top) for b in (p.bbox() for p in ends.each())])
+        ends = ends.sized(_units(60), _units(36), 2)
     for x0, y0, x1, y1 in plan.blocks():
-        for metal, dx, dy in (("M1", 0, 0), ("M2", 13, 0), ("M3", 0, 13), ("M4", 0, 0)):
+        for metal, dx, dy in (("M1", 0, 0), ("M2", 13, 0), ("M3", 0, 13)):
             out.append(f"- LAYER {metal} RECT {_point(x0, max(0, y0 - dy))} {_point(x1 + dx, y1)} ;")
+        block = kdb.Region(kdb.Box(*map(_units, (x0, y0, x1, y1)))) - ends
+        out += [f"- LAYER M4 RECT ( {b.left} {b.bottom} ) ( {b.right} {b.top} ) ;"
+                for b in (p.bbox() for p in block.decompose_trapezoids_to_region().each())]
     return out
 
 
@@ -269,11 +285,11 @@ def _write_def(path: Path, plan: Floorplan, cells: dict[str, str], nets: dict[st
         row = plan.cell_rows[site.row]
         return f"- {name} {cells[name]} + FIXED {_point(site.x, row.y)} {site.orient(row)} ;"
 
-    def pin(name: str) -> str:
-        metal, (x0, y0, x1, y1) = nets[name].pin
-        driven = any(p in OUTPUTS for _, p in nets[name].ends)
-        return (f"- {name} + NET {name} + DIRECTION {'OUTPUT' if driven else 'INPUT'} + USE SIGNAL + LAYER "
-                f"{metal.upper()} {_point(0, 0)} {_point(x1 - x0, y1 - y0)} + FIXED {_point(x0, y0)} N ;")
+    def pins(net: str) -> list[str]:
+        driven = any(p in OUTPUTS for _, p in nets[net].ends)
+        return [f"- {name} + NET {net} + DIRECTION {'OUTPUT' if driven else 'INPUT'} + USE SIGNAL + LAYER "
+                f"{metal.upper()} {_point(0, 0)} {_point(x1 - x0, y1 - y0)} + FIXED {_point(x0, y0)} N ;"
+                for name, (metal, (x0, y0, x1, y1)) in nets[net].pins(net).items()]
 
     def supply(name: str) -> str:
         out = []
@@ -284,16 +300,17 @@ def _write_def(path: Path, plan: Floorplan, cells: dict[str, str], nets: dict[st
             width, a, b = (x1 - x0, (x, y0), (x, y1)) if metal == "m3" else (y1 - y0, (x0, y), (x1, y))
             out.append(f"{metal.upper()} {_units(width)} + SHAPE STRIPE {_point(*a)} {_point(*b)}")
         wires = f" + ROUTED {' NEW '.join(out)}" if out else ""
-        return f"- {name} ( * {name} ) + USE {'POWER' if name == 'VDD' else 'GROUND'}{wires} ;"
+        use = {"VDD": f"( * {name} ) + USE POWER", "VSS": f"( * {name} ) + USE GROUND"}.get(name, "+ USE SIGNAL")
+        return f"- {name} {use}{wires} ;"
 
     def net(name: str) -> str:
-        ends = [f"( PIN {name} )"] if nets[name].pin else []
+        ends = [f"( PIN {p} )" for p in nets[name].pins(name)]
         return " ".join([f"- {name}", *ends, *(f"( {i} {p} )" for i, p in nets[name].ends), "+ USE SIGNAL ;"])
 
     section("COMPONENTS", [component(n) for n in cells])
-    section("PINS", [pin(n) for n in nets if nets[n].pin])
+    section("PINS", [p for n in nets for p in pins(n)])
     section("BLOCKAGES", _blockages(plan, nets))
-    section("SPECIALNETS", [supply(n) for n in stdcells.SUPPLIES])
+    section("SPECIALNETS", [supply(n) for n in dict.fromkeys((*stdcells.SUPPLIES, *(s[0] for s in supplies)))])
     section("NETS", [net(n) for n in nets])
     path.write_text("\n".join([*lines, "END DESIGN", ""]))
 

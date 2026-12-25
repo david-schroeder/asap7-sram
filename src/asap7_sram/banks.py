@@ -46,9 +46,9 @@ class Bank:
         return [f"line{k}" for k in range(self.index)] if self.last else []
 
 
-def control_logic(rows: int, bank: Bank, timing: Timing = Timing(), lvt: bool = False) -> Netlist:
+def control_logic(rows: int, bank: Bank, timing: Timing = Timing(), lvt: bool = False, cols: int = 32) -> Netlist:
     """The control logic of an array with everything that picks the bank. The upper address bits follow the others."""
-    n = control.control(rows, timing, lvt, latched=False)
+    n = control.control(rows, timing, lvt, cols, latched=False)
     first = sum(p.startswith("addr") for p in n.pins)
     upper = [f"addr{first + i}" for i in range(bank.address_bits)]
     # The array's own logic gets `pick` as its ce
@@ -76,9 +76,9 @@ def control_logic(rows: int, bank: Bank, timing: Timing = Timing(), lvt: bool = 
     return n
 
 
-def bit_slice(bank: Bank, lvt: bool = False) -> Netlist:
+def bit_slice(bank: Bank, lvt: bool = False, masked: bool = False) -> Netlist:
     """That of control.py with the lines between the banks."""
-    n = control.bit_slice()
+    n = control.bit_slice(masked=masked)
     n.gates = [replace(g, name=f"g{i}") for i, g in enumerate(g for g in n.gates if g.nets.get("Y") != "rd")]
     own = f"line{bank.index}"
     n.pins = tuple(p for p in n.pins if p != "rd") + ("off",)

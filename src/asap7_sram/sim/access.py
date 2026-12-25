@@ -2,8 +2,10 @@
 the bitcells they address, all as transistors.
 
 What is modelled
-  * The control logic with all its cells, every wordline driver, and all columns of the bits in `bits`. The
-    other bits only load the wordlines, control lines and clock with their gates.
+  * The control logic with all its cells, all columns of the bits in `bits`, and the wordline drivers of all rows
+    that share an address line with an addressed one. The other bits only load the wordlines, control lines and
+    clock with their gates. That gives the times of a model with everything in it within 1 ps, and the split on the
+    sense lines within 2 mV.
   * Two rows of real cells: the first, at the far end of the bitlines, and the last, next to the column
     circuits. The off pass-gates of the other rows are lumped into transistors along the bitlines.
   * Resistance and capacitance of all lines and circuits of the data path as in path.py, from pex/values.py.
@@ -25,16 +27,17 @@ from itertools import product
 
 from .. import control, macro
 from ..cells.wl_driver import LongWlDriver, driver
-from ..circuits import MUX, SENSE_AMP
+from ..circuits import MASKED_WRITE_DRIVER, MUX, PRECHARGE, READ_MUX, SENSE_AMP, WRITE_MUX
 from ..pex.process import per_um, process
 from ..pex.values import values
-from ..pex.wires import LENGTHS
+from ..pex.wires import HOOKED, LENGTHS
 from . import ngspice, path
 
 # fF per um by level: an average signal wire in the ASAP7 platform of OpenROAD-flow-scripts (setRC.tcl), times
 # what process.py makes of the same capacitance tables. An extraction of the first macro gives 0.08 to 0.13
 ROUTED = {"low": 0.121, "nominal": 0.139, "high": 0.173}
 JOINT = {"low": 40.0, "nominal": 120.0, "high": 250.0}  # ohm of the vias and contacts at each end of a wire
+HOOK = 0.25  # of JOINT, for a line that starts on several vias
 LOCAL = 1.0  # um, a wire of the control logic that the first macro does not have
 BIT = MUX * 0.216  # um, the clock's way past one bit
 RD_LOAD = 5.0  # fF on every output
@@ -53,6 +56,7 @@ class Op:
     data: int = 0
     we: bool = False
     ce: bool = True
+    mask: int = -1  # the write mask, if there is one. By default all of it is 1
 
 
 @dataclass(frozen=True)
@@ -73,7 +77,8 @@ class Cycle:
 @dataclass(frozen=True)
 class Result:
     cycles: list[Cycle]
-    margins: dict[str, float]  # ps, the smallest over all accesses for each rule in RULES; negative is wrong
+    margins: dict[str, float]  # ps, the smallest over all accesses for each rule in RULES and for WRITTEN; negative is
+    # wrong
     kept: bool  # every modelled cell holds what it should at the end
     glitch: float  # V, the most gate drive on a wordline or mux line that is not addressed
 
@@ -93,6 +98,7 @@ RULES = {
     "write mux off before precharge on": ("WY", "PCHB"),
     "sense amplifier off before sense precharge on": ("SAE", "SPCB"),
 }
+WRITTEN = "cell flipped before write mux or wordline off"  # one more, for the writes that change a bit
 
 
 class _Deck:
@@ -157,6 +163,66 @@ def _inside(n: control.Netlist, wires: dict[str, float], level: str) -> dict[str
     return out
 
 
+def _rows(rows: int, real: tuple[int, int]) -> list[int]:
+    """Those that share XA or XB with a row in `real`. On the lines of all others nothing ever switches."""
+    a, _ = macro.predecode(rows)
+    return [r for r in range(rows) if any(r % a == n % a or r // a == n // a for n in real)]
+
+
+def _clock_load(bit_slice: control.Netlist, extracted: bool) -> str:
+    """Subcircuit of what a bit's registers put on clk: the first inverter in each, and the wires inside the cell."""
+    out = [".subckt clock_load CLK VDD VSS"]
+    for k, cell in enumerate(g.cell for g in bit_slice.gates if g.nets.get("CLK") == "clk"):
+        text = control.extracted_cell(cell) if extracted else control.library()[cell].spice()
+        words = [w for w in map(str.split, text.splitlines()) if w[0][0] in "NC" and "CLK" in w[1:4]]
+        inverter = {n for w in words if w[0][0] == "N" for n in w[1:4]}
+        for name, *nets, last in ((w[0], *w[1:4], w[4:]) if w[0][0] == "N" else (*w[:3], w[3:]) for w in words):
+            nets = [n if n in ("CLK", "VDD", "VSS") else f"inner{k}" if n in inverter else "0" for n in nets]
+            out.append(" ".join((f"{name}_{k}", *nets, *last)))
+    return "\n".join([*out, ".ends"])
+
+
+def _loads(d: _Deck, b: int, real: tuple[int, int], v: dict[str, float]) -> None:
+    """Bit `b` as nothing but the gates on its lines, and what they switch as far as that matters for their load."""
+    def mos(model: str, drain: str, gate: str, source: str, fins: int) -> None:
+        bulk = "vss" if model[0] == "n" else "vdd"
+        d.add(f"nload{d.name()} {drain} {gate} {source} {bulk} 0 {model} l=20n nfin={fins}")
+
+    lines = [("PCHB", PRECHARGE, "PCHB", MUX)]
+    lines += [(f"{pin}{c}", circuit, pin, 1) for c in range(MUX)
+              for pin, circuit in (("YB", READ_MUX), ("WY", WRITE_MUX))]
+    for line, circuit, pin, count in lines:
+        on = [m for m in circuit.devices if m.g == pin]
+        mos(on[0].model, "vdd", f"{line}_{b}", "vdd", count * sum(m.nfin for m in on))
+    d.x("sense_amp", f"rdl{b}", "vdd", f"SAE_{b}", f"SPCB_{b}")  # it finds a 0
+    d.add(f"crdl{b} rdl{b} 0 {v['rdl'] + v['rdl_rdlb']}f")
+    d.x("clock_load", f"ck_{b}")
+    for r in real:  # pass-gates, those on one side of the cells with a 0 behind them
+        gate, low = f"wl{r}_{b}g", f"q{r}_{b}"
+        d.wire(f"wl{r}_{b}", gate, v["cell_wl_ohm"] / MUX, MUX * 2 * (v["q_wl"] + v["bl_wl"]))
+        mos("nmos_sram", "vdd", gate, "vdd", MUX)
+        mos("nmos_sram", "vdd", gate, low, MUX)
+        mos("nmos_sram", low, "vdd", "vss", MUX)
+
+
+def _shared_masks(d: _Deck, bits: tuple[int, ...], n_bits: int, mask: int, wires: dict[str, float],
+                  v: dict[str, float]) -> None:
+    """The registers of mask bits that several bits share, with the write drivers that are not modelled as gates."""
+    gates = [m for m in MASKED_WRITE_DRIVER.devices if m.g == "WM"]
+    um = max(_um("WM", wires), (mask - 1) * BIT)
+    for j in range(n_bits // mask):
+        real = [b for b in bits if b // mask == j]
+        d.x("mask_slice", f"ck_{j * mask}", f"mask{j}" if real else "vdd", f"WMc{j}")
+        d.add(f"cwm{j} WMc{j} 0 {um * ROUTED[d.level] + (mask - len(real)) * v['masked_wm']}f")
+        for model, bulk in (("nmos", "vss"), ("pmos", "vdd")):
+            fins = sum(m.nfin for m in gates if m.model.startswith(model)) * (mask - len(real))
+            name = next(m.model for m in gates if m.model.startswith(model))
+            if fins:
+                d.add(f"nwm{model}{j} {bulk} WMc{j} {bulk} {bulk} 0 {name} l=20n nfin={fins}")
+        for b in real:  # the far end of the line
+            d.wire(f"WMc{j}", f"WM{b}", _routed(um, d.level)[0], 0)
+
+
 def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list[tuple[float, float]]:
     """An input that is right only from `setup` before to `hold` after each edge, and inverted between."""
     points = [(0.0, 1 - value(ops[0]))]
@@ -168,16 +234,18 @@ def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list
     return points
 
 
-def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
-             memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool,
+def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist, memory: dict[int, int],
+             flip: bool, wires: dict[str, float], lvt: bool, mask: int | None = None,
              bit_slice: control.Netlist | None = None) -> None:
     """The array of a macro. A `bit_slice` of banks.py has further pins; `off` is one node, the others one per bit."""
     n_bits, v, extracted = cols // MUX, values(d.level), d.level != "low"
-    bit_slice = bit_slice or control.bit_slice(lvt)
+    bit_slice, writer = bit_slice or control.bit_slice(lvt, mask == 1), "masked_" if mask else ""
+    netlists = [logic, bit_slice, *([control.mask_slice(mask)] if mask and mask > 1 else [])]
     d.add(path.block_spice(d.level), path.cell_spice(d.level),
           *(path.amp_spice(d.level, path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
-          SENSE_AMP.spice(), control.spice_cells(logic, bit_slice, extracted=extracted),
-          *(n.spice(_inside(n, wires, d.level)) for n in (logic, bit_slice)))
+          SENSE_AMP.spice(), _clock_load(bit_slice, extracted),
+          control.spice_cells(*netlists, extracted=extracted),
+          *(n.spice(_inside(n, wires, d.level)) for n in netlists))
 
     # --- control logic and its lines ---------------------------------------------------------
     outputs = [p for p in logic.pins if p.isupper()]
@@ -188,7 +256,12 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
             d.add(f".ic v(xcontrol.x{g.name}.{control.state_net(g.cell, extracted)})=0")
     d.add(f".ic v(xcontrol.act)=0 v(xcontrol.actn)={d.vdd}")
     for p in outputs:
-        d.routed(f"c_{p}", p, _um(p, wires))
+        um = _um(p, wires)
+        if p in HOOKED:
+            d.wire(f"c_{p}", p, um * per_um(process(d.level).m123, HOOKED[p]) + HOOK * JOINT[d.level],
+                   um * ROUTED[d.level] * HOOKED[p] / 18)
+        else:
+            d.routed(f"c_{p}", p, um)
         kind = p.rstrip("0123456789").lower()
         if kind == "xa" and driver(rows) is LongWlDriver:
             d.ladder(p, p, rows, v["xa_m4_ohm"], v["xa_m4"])
@@ -205,7 +278,7 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
     real = (0, rows - 1)
     a, _ = macro.predecode(rows)
     wordline = v["wl"] - 2 * v["q_wl"] - 2 * v["bl_wl"]  # full cells bring the rest
-    for r in range(rows):
+    for r in _rows(rows, real):
         near = rows - 1 - r
         xa, xb = f"XA{r % a}_{near}", f"XB{r // a}_{near}"
         d.x("wl_driver", xa, xb, f"wl{r}")
@@ -218,22 +291,20 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
         else:
             d.wire(f"wl{r}", f"wl{r}_0", v["wl_lead_ohm"], v["wl_end"] + (cols + 2) * v["wl"])
 
+    if mask and mask > 1:
+        _shared_masks(d, bits, n_bits, mask, wires, v)
     for b in range(n_bits):
-        d.x("bit_slice", f"ck_{b}", f"wd{b}" if b in bits else "vss", f"Dc{b}", f"rdlc{b}", f"rdlbc{b}",
-            *(p if p == "off" else f"{p}{b}" for p in bit_slice.pins[5:]))
+        if b not in bits:
+            _loads(d, b, real, v)
+            continue
+        d.x("bit_slice", f"ck_{b}", f"wd{b}", f"Dc{b}", f"rdlc{b}", f"rdlbc{b}",
+            *(p if p == "off" else f"{'WMc' if p == 'WM' else p}{b}" for p in bit_slice.pins[5:]))
+        if mask == 1:
+            d.routed(f"WMc{b}", f"WM{b}", _um("WM", wires))
         for a, z, net in ((f"Dc{b}", f"D{b}", "D"), (f"rdl{b}", f"rdlc{b}", "RDL"), (f"rdlb{b}", f"rdlbc{b}", "RDLB")):
             d.routed(a, z, _um(net, wires))
         if "rd" in bit_slice.pins:
             d.add(f"crd{b} rd{b} 0 {RD_LOAD}f")
-        if b not in bits:  # gates only, on lines that stay at the supply
-            for c in range(MUX):
-                d.x("precharge", "vdd", "vdd", f"PCHB_{b}")
-                d.x("read_mux", "vdd", "vdd", f"YB{c}_{b}", "vdd", "vdd")
-                d.x("write_mux", "vdd", "vdd", f"WY{c}_{b}", "vdd", "vdd")
-                for r in real:
-                    d.x("bitcell", "vdd", "vdd", f"wl{r}_{b}", f"q{r}_{b}_{c}", f"qb{r}_{b}_{c}")
-            d.x("sense_amp", f"rdl{b}", f"rdlb{b}", f"SAE_{b}", f"SPCB_{b}")
-            continue
 
         # --- one bit with everything in it ----------------------------------------------------
         for c in range(MUX):
@@ -264,9 +335,11 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
             d.x("write_mux", f"BL{col}_ws", f"BLB{col}_ws", f"WY{c}_{b}", f"wdlm{b}", f"wdlbm{b}")
         d.add(path.sense_lines(f"rdl{b}_", (f"rdlm{b}", f"rdlbm{b}"), (f"rdl{b}", f"rdlb{b}"), d.level))
         for net in ("wdl", "wdlb"):
-            d.wire(f"{net}{b}", f"{net}m{b}", v["wdl_ohm"], v["wdl"])
-        d.wire(f"D{b}", f"Dw{b}", v["d_ohm"], v["d"])
-        d.x("write_driver", f"Dw{b}", f"wdl{b}", f"wdlb{b}")
+            d.wire(f"{net}{b}", f"{net}m{b}", v[f"{writer}wdl_ohm"], v[f"{writer}wdl"])
+        d.wire(f"D{b}", f"Dw{b}", v[f"{writer}d_ohm"], v[f"{writer}d"])
+        if mask:
+            d.wire(f"WM{b}", f"WMw{b}", v["masked_wm_ohm"], v["masked_wm"])
+        d.x(f"{writer}write_driver", f"Dw{b}", *([f"WMw{b}"] if mask else []), f"wdl{b}", f"wdlb{b}")
         against = (b % 2 == 0) ^ flip  # the value that this amplifier's offset works against
         d.x(f"sense_amp{int(against)}", f"rdl{b}", f"rdlb{b}", f"SAE_{b}", f"SPCB_{b}")
 
@@ -312,25 +385,32 @@ class _Waves:
         return out
 
 
+def written(op: Op, old: int, n_bits: int, mask: int | None) -> int:
+    """What a write leaves in a word."""
+    picked = sum(1 << b for b in range(n_bits) if not mask or op.mask >> b // mask & 1)
+    return op.data & picked | old & ~picked
+
+
 def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
-             wires: dict[str, float] = LENGTHS, lvt: bool = False) -> Result:
+             wires: dict[str, float] = LENGTHS, lvt: bool = False, mask: int | None = None) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
     `memory` is what they hold at the start, by address; `logic` replaces the control logic, and `lvt` puts LVT cells
     on the critical path of the bit slices and of the control logic, if that is not replaced. `level` picks the
     wires, one of pex.process.LEVELS, and `wires` has the length of each in um. `high` is the part of a cycle that
-    clk is high."""
+    clk is high. `mask` is how many bits share a bit of the write mask, or None without one."""
     n_bits = cols // MUX
     bits = (0, n_bits - 1) if bits is None else bits
     real = (0, rows - 1)
     if any(op.addr // MUX not in real for op in ops):
         raise ValueError(f"only the addresses of rows {real} have real cells")
-    mask = sum(1 << b for b in bits)
+    modelled = sum(1 << b for b in bits)
     memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
     d = _Deck(vdd, level)
-    _circuit(d, rows, cols, bits, logic or control.control(rows, lvt=lvt), memory, flip, wires, lvt)
+    logic = logic or control.control(rows, control.timing(rows, cols), lvt, cols)
+    _circuit(d, rows, cols, bits, logic, memory, flip, wires, lvt, mask)
 
     stop = START + len(ops) * cycle + TAIL
     clock = [(0.0, 0.0)]
@@ -344,11 +424,13 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
         d.source(f"addr{i}", _wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
     for b in bits:
         d.source(f"wd{b}", _wave(ops, lambda op, b=b: op.data >> b & 1, cycle, setup, hold))
+    for j in sorted({b // mask for b in bits} if mask else ()):
+        d.source(f"mask{j}", _wave(ops, lambda op, j=j: op.mask >> j & 1, cycle, setup, hold))
 
-    near, far = bits[0], bits[-1]
+    near, far, others = bits[0], bits[-1], [r for r in _rows(rows, real) if r not in real]
     nodes = [f"{n}_{b}" for b in (near, far) for n in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY")
                                                                                 for c in range(MUX)))]
-    nodes += [f"wl{r}_{b}" for r in real for b in (near, far)] + [f"wl{r}_0" for r in range(rows) if r not in real]
+    nodes += [f"wl{r}_{b}" for r in real for b in (near, far)] + [f"wl{r}_0" for r in others]
     nodes += [f"{n}{b}" for b in bits for n in ("rd", "rdl", "rdlb")]
     nodes += [f"{n}{b}_{c}_{i}" for b in bits for c in range(MUX) for n in ("BL", "BLB") for i in (0, 4)]
     nodes += [f"{q}{r}_{b}_{c}" for r in real for b in bits for c in range(MUX) for q in ("q", "qb")]
@@ -366,20 +448,23 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
         low = line in ("PCHB", "SPCB", "YB")
         spans[line] = w.active(names, vdd - THRESHOLD if low else THRESHOLD, not low)
 
-    cycles, last = [], None
+    cycles, last, written_in_time = [], None, float("inf")
     for i, op in enumerate(ops):
         edge = START + i * cycle
-        expected = memory[op.addr] & mask if op.ce else last
+        expected = memory[op.addr] & modelled if op.ce else last
         if op.ce and op.we:
-            memory[op.addr] = op.data
+            old, memory[op.addr] = memory[op.addr], written(op, memory[op.addr], n_bits, mask)
+            for b in (near, far):
+                if (old ^ memory[op.addr]) >> b & 1:
+                    written_in_time = min(written_in_time, _write_margin(w, op, b, edge, edge + cycle))
         cycles.append(_cycle(w, op, edge, cycle, bits, spans, vdd, expected))
         last = expected
     accesses = [op for op in ops if op.ce]
-    margins = {rule: _margin(spans, *pair, accesses) for rule, pair in RULES.items()}
+    margins = {rule: _margin(spans, *pair, accesses) for rule, pair in RULES.items()} | {WRITTEN: written_in_time}
     kept = all((w.at(f"q{r}_{b}_{c}", stop) - w.at(f"qb{r}_{b}_{c}", stop))
                * (1 if memory[MUX * r + c] >> b & 1 else -1) > 0.9 * vdd
                for r in real for b in bits for c in range(MUX))
-    glitch = max([0.0, *(max(w.v[f"wl{r}_0"]) for r in range(rows) if r not in real)])
+    glitch = max([0.0, *(max(w.v[f"wl{r}_0"]) for r in others)])
     writes = [op for op in accesses if op.we]
     for line, which, values in (("WL", accesses, real), ("YB", accesses, range(MUX)), ("WY", writes, range(MUX))):
         for (a, b), op in zip(spans[line], which):  # while the addressed one is on
@@ -409,6 +494,19 @@ def _margin(spans, first: str, second: str, accesses: list[Op]) -> float:
     return min((y[0] - x[1] for x, y in zip(a, b)), default=float("inf"))
 
 
+def _write_margin(w: _Waves, op: Op, bit: int, start: float, stop: float) -> float:
+    """Time from when the two sides of a cell cross until its write mux or its wordline turns off, or -inf if they do
+    not cross while both are on."""
+    row, col = divmod(op.addr, MUX)
+    ends = [next((b for a, b in w.active([line], THRESHOLD, True) if start < a < stop), start)
+            for line in (f"WY{col}_{bit}", f"wl{row}_{bit}")]
+    sides = [w.v[f"{q}{row}_{bit}_{col}"] for q in ("q", "qb")]
+    apart = [a - b for a, b in zip(*sides)]
+    first, last = w.index(start), w.index(min(ends))
+    crossed = next((w.t[i] for i in range(first, last) if apart[i] * apart[first] <= 0), None)
+    return float("-inf") if crossed is None else min(ends) - crossed
+
+
 def _cycle(w: _Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float, expected) -> Cycle:
     level = {b: w.at(f"rd{b}", edge + cycle + KEPT) for b in bits}
     clear = all(not 0.1 * vdd < v < 0.9 * vdd for v in level.values())
@@ -436,18 +534,19 @@ def _input_circuits() -> dict[str, control.Netlist]:
     cell = {net: g.cell for g in control.control(16).gates for p, net in g.nets.items() if p in control.OUTPUTS}
     register = control.Netlist("register", ("ck", "d", "qn"))
     register.add(cell["wen"], "qn", "ck", "d")
-    address = control.Netlist("address", ("closed", "wlen", "d", "line1", "line0"))
+    address = control.Netlist("address", ("closed", "set", "act", "d", "line1", "line0"))
     address.add(cell["a2"], "a1", CLK="closed", D="d")
     address.add(cell["an2"], "a0", "a1")
     for v in "10":
-        address.add(cell["XA0"], f"line{v}", "wlen", address.add(cell["dec0"], f"dec{v}", f"a{v}", f"a{v}"))
+        address.add(cell["XA0"], f"line{v}", "set", "act", address.add(cell["dec0"], f"dec{v}", f"a{v}", f"a{v}"))
     start = control.Netlist("start", ("clk", "d", "act"))
     start.add(cell["en"], "en", CLK="clk", D="d")
     start.add(cell["set_n"], "set_n", "clk", "en", "VDD")
     start.add(cell["act"], "act", "set_n", "actn")
     start.add(cell["actn"], "actn", "act", "VDD")
+    start.add(cell["set"], "set", "set_n")
     start.add(cell["wlen"], "wlen", "act")
-    start.add(cell["busy"], "busy", "set_n", "actn", "VDD")
+    start.add(cell["busy"], "busy", "set_n", "VDD")
     return {n.name: n for n in (register, address, start)}
 
 
@@ -476,10 +575,10 @@ def input_times(corner: str = "TT", cols: int = 32, vdd: float = 0.7, step: floa
     d.add(f"xcontrol {' '.join(pins.get(p, 'vss' if p.islower() else f'c_{p}') for p in logic.pins)} vdd vss control",
           f".ic v(xcontrol.act)=0 v(xcontrol.actn)={vdd}")
     clocks = {"clk": "ck", "once": "once", "near": "ck_0", "far": f"ck_{n_bits - 1}", "closed": "xcontrol.closed",
-              "wlen": "xcontrol.wlen"}
+              "set": "xcontrol.set", "act": "xcontrol.act"}
     d.add(*(f"e{name} e{name} 0 {node} 0 1" for name, node in clocks.items()))
     kinds = [("we_in", "register", ("clk",)), ("wd_in", "register", ("near",)), ("wd_in", "register", ("far",)),
-             ("addr_in", "address", ("closed", "wlen")), ("ce_in", "start", ("once",))]
+             ("addr_in", "address", ("closed", "set", "act")), ("ce_in", "start", ("once",))]
     nodes = {}
     for new, what in product((0, 1), offsets):
         for i, x in enumerate(offsets[what]):

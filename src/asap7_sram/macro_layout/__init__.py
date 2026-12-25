@@ -20,6 +20,7 @@ from ..banks import Bank
 from ..cells import Bitcell
 from ..circuits import MUX
 from ..control import SUFFIX, Timing
+from ..control import timing as default_timing
 from ..geom import Canvas, dbu
 from . import floorplan, logic, openroad, stdcells
 from .floorplan import CPP, ROW, TAP, Floorplan, Rect, Seat
@@ -29,8 +30,9 @@ from .openroad import NoRoom, Site, Wire
 # (density, seed). If none can, the macro gets another cell row.
 FILL, ATTEMPTS = 0.88, ((0.9, 1), (0.9, 2), (1.0, 1))
 # With 64 rows the 16 address lines need more wiring: at 0.81 no placement could be routed. In a macro of its own such
-# an array also has all inputs coming from the right edge, and 0.7 was too much as well.
-FILL_64, FILL_64_ALONE = 0.7, 0.6
+# an array also has all inputs coming from the right edge, and 0.7 was too much as well. With 128 rows 0.6 left 39
+# places too close, and 0.45 at most 3.
+FILL_64, FILL_64_ALONE, FILL_128_ALONE = 0.7, 0.6, 0.45
 # Cells do not start before this where the 16 address lines of 64 rows end. The latches have M2 of their own, and one of
 # them next to the lines leaves several no way out: in larger macros 8 of 9 placements could not be routed without the
 # lane, and all of 23 with it.
@@ -55,6 +57,7 @@ class MacroLayout:
     joints: dict[str, tuple[str, Rect]]  # metal and rectangle by which each line of the data path is continued
     routes: dict[str, Wire]
     fill: float  # share of the cell rows' width that standard cells take, taps and fillers not counted
+    mask: int | None = None  # how many bits share a bit of the write mask, or None without one
 
     @property
     def words(self) -> int:
@@ -79,46 +82,49 @@ class MacroLayout:
 
     def wires(self) -> dict[str, dict[str, float]]:
         """um of each metal per net, from the end of the data path's lines on."""
-        out = {}
-        for net, route in self.routes.items():
-            length = dict(route.length)
-            if net in self.joints:
-                metal, (x0, y0, x1, y1) = self.joints[net]
-                length[metal] = length.get(metal, 0) + max(x1 - x0, y1 - y0)
-            out[net] = {m: round(length[m] / 1000, 3) for m in sorted(length)}
-        return out
+        lengths = {net: dict(route.length) for net, route in self.routes.items()}
+        for line, (metal, (x0, y0, x1, y1)) in self.joints.items():
+            length = lengths[logic.line_net(line, self.mask)]
+            length[metal] = length.get(metal, 0) + max(x1 - x0, y1 - y0)
+        return {net: {m: round(length[m] / 1000, 3) for m in sorted(length)} for net, length in lengths.items()}
 
     def length(self, pin: str) -> float:
         """um from a pin to its cells, all metals together."""
         return sum(self.wires()[pin].values())
 
 
-def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing = Timing(),
+def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing | None = None,
           name: str | None = None, folder: Path | None = None, lvt: bool = False, seat: Seat | None = None,
-          bottom_rows: int = 1, bank: Bank | None = None) -> MacroLayout:
+          bottom_rows: int = 1, mask: int | None = None, bank: Bank | None = None) -> MacroLayout:
     """One array with rows * 4 words of cols / 4 bits: a macro, or with a `seat` a part of a larger one. `folder` keeps
     the files of OpenROAD, `lvt` puts LVT cells on the critical path, `bottom_rows` is the least number of cell
-    rows below the wordline drivers, and `bank` tells which words of a larger macro it has, if not all."""
-    if rows > 64:
-        raise ValueError("macros have up to 64 rows: with more, XA enters on M4, which logic.lines does not look at")
+    rows below the wordline drivers, `mask` how many bits share a bit of the write mask, if there is one, and `bank`
+    tells which words of a larger macro it has, if not all."""
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
-            return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows, bank)
-    folder.mkdir(parents=True, exist_ok=True)
-    datapath = layout.cell(f"datapath_{rows}x{cols}") or macro.datapath(layout, bitcell, rows, cols)
+            return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows, mask, bank)
     bits = cols // MUX
-    parts = logic.parts(rows, bits, timing, lvt, bank)
+    if mask and bits % mask:
+        raise ValueError(f"{bits} bits cannot share mask bits by {mask}")
+    folder.mkdir(parents=True, exist_ok=True)
+    datapath = (layout.cell(f"datapath_{rows}x{cols}{'_masked' if mask else ''}")
+                or macro.datapath(layout, bitcell, rows, cols, bool(mask)))
+    parts = logic.parts(rows, bits, timing or default_timing(rows, cols), lvt, mask, bank)
     cells = {k: v for part in parts for k, v in part.cells().items()}
     needed = sum(stdcells.cell(c).width for c in parts[0].cells().values())
-    most = FILL if rows < 64 else FILL_64 if seat else FILL_64_ALONE
+    most = FILL if rows < 64 else FILL_64 if seat else FILL_64_ALONE if rows < 128 else FILL_128_ALONE
 
     failed = []
     for bottom_rows in range(bottom_rows, MOST_ROWS + 1):
-        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows, seat, bank)
+        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows, seat, mask, bank)
         nets = logic.connect(parts, seat)
-        joints = logic.lines(datapath, plan, nets)
-        for net, line in joints.items():
-            nets[net].pin = line
+        joints = logic.lines(datapath, plan, nets, mask)
+        for end, line in joints.items():
+            net = nets[logic.line_net(end, mask)]
+            if net.pin:
+                net.more.append(line)
+            else:
+                net.pin = line
         sites = logic.place_bits(plan, parts, nets)
         free = {k: plan.cell_rows[k].x0 + TAP for k in range(min(s.row for s in sites.values()))}
         if rows >= 64:
@@ -131,11 +137,13 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
             continue
         for net, pin in logic.macro_pins(plan, parts, nets, sites, seat, bank).items():
             nets[net].pin = pin
-        if rows >= 64:
-            sites |= logic.place_drivers(plan, parts, nets)
-        supplies = list(_supplies(plan))
+        sites |= logic.place_drivers(plan, parts, nets)
+        hooks, supplies = logic.hook_up(datapath, plan, parts, sites), list(_supplies(plan))
+        fixed = [*supplies, *((net, *shape) for net, wire in hooks.items() for shape in wire.shapes)]
         try:
-            placed, routes = _place_and_route(folder, plan, parts, nets, sites, free, supplies, seat)
+            placed, routes = _place_and_route(folder, plan, parts, {n: v for n, v in nets.items() if n not in hooks},
+                                              sites, free, fixed, seat)
+            routes |= hooks
             break
         except NoRoom as error:
             failed.append(f"with {bottom_rows} rows below the wordline drivers:\n{error}")
@@ -144,22 +152,20 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
     else:
         raise ValueError(f"the control logic does not fit into {MOST_ROWS} rows")
 
-    c = Canvas(layout, name or f"asram_{rows * MUX}x{bits}")
-    _place_datapath(c, datapath, plan)
+    c = Canvas(layout, name or views.name(rows * MUX, bits, mask))
+    _place_datapath(c, datapath, plan, mask)
     _place_cells(c, plan, parts, placed)
     _fill_gaps(c, datapath, plan)
     for net, layer, rect in supplies:
         c.rect(layer, *rect)
-    pins = {}
-    for net in (n for n in nets if nets[n].pin):
+    for metal, (x0, y0, x1, y1) in joints.values():
+        c.rect(metal, x0, y0 - 5 * (metal == "m1"), x1, y1)  # a via may be at the very end
+    pins, inside = {}, {logic.line_net(line, mask) for line in joints}
+    for net in (n for n in nets if nets[n].pin and n not in inside):
         metal, rect = nets[net].pin
         c.rect(metal, *rect)
-        if net in joints:
-            if metal == "m1":  # a via may be at the very end
-                c.rect(metal, rect[0], rect[1] - 5, *rect[2:])
-        else:
-            pins[net] = (rect,)
-            c.label(metal, (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2, net)
+        pins[net] = (rect,)
+        c.label(metal, (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2, net)
     for route in routes.values():
         for layer, rect in route.shapes:
             c.rect(layer, *rect)
@@ -171,7 +177,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
 
     room = sum(r.x1 - r.x0 for r in plan.cell_rows)
     return MacroLayout(c.cell, plan, parts, pins, joints, routes,
-                       sum(stdcells.cell(k).width for k in cells.values()) / room)
+                       sum(stdcells.cell(k).width for k in cells.values()) / room, mask)
 
 
 def _place_and_route(folder: Path, plan: Floorplan, parts: list[logic.Part], nets: dict[str, openroad.Net],
@@ -197,10 +203,15 @@ def _place_and_route(folder: Path, plan: Floorplan, parts: list[logic.Part], net
 def reference(built: MacroLayout, bitcell: type[Bitcell]) -> tuple[list, list[str]]:
     """Intended netlist of the macro as (devices, pins), for LVS. Like in macro.reference, the lines inside the
     data path are pins too, so that each has to be the net with that name."""
-    devices, names = macro.reference(bitcell, built.plan.rows, built.plan.cols)
+    def net(line: str) -> str:
+        return logic.line_net(line, built.mask)
+
+    devices, names = macro.reference(bitcell, built.plan.rows, built.plan.cols, bool(built.mask))
+    if built.mask:
+        devices = [replace(m, d=net(m.d), g=net(m.g), s=net(m.s)) for m in devices]
     for part in built.parts:
         devices += part.devices()
-    return devices, list(dict.fromkeys([*names, *built.pins]))
+    return devices, list(dict.fromkeys([*map(net, names), *built.pins]))
 
 
 def write_wires(built: MacroLayout, path: Path) -> Path:
@@ -214,7 +225,7 @@ def write_wires(built: MacroLayout, path: Path) -> Path:
 def description(built: MacroLayout) -> views.Macro:
     """What the views need to know. Outline and pins are those of the layout, all timing and power is made up."""
     m = views.Macro(built.cell.name, built.words, built.bits, built.width, built.height, (), _NO_TIMING, _NO_POWER,
-                    made_up="all timing and power")
+                    made_up="all timing and power", mask=built.mask)
     return replace(m, pins=tuple(views.Pin(n, built.pins[n]) for n in m.pin_names()))
 
 
@@ -240,13 +251,15 @@ def _supplies(plan: Floorplan) -> Iterator[tuple[str, str, Rect]]:
                 yield net, "v3", (x0, y0, x1, y1)
 
 
-def _place_datapath(c: Canvas, datapath: kdb.Cell, plan: Floorplan) -> None:
+def _place_datapath(c: Canvas, datapath: kdb.Cell, plan: Floorplan, mask: int | None) -> None:
     trans = kdb.Trans(kdb.Vector(*map(dbu, plan.origin)))
     c.cell.insert(kdb.CellInstArray(datapath.cell_index(), trans))
     for metal in ("m1", "m2", "m3", "m4"):  # LVS reads the labels of the top cell only
         li = c.layout.layer(tech.LAYERS[metal][0], tech.LABEL_DATATYPE)
         for s in datapath.shapes(li).each(kdb.Shapes.STexts):
-            c.cell.shapes(li).insert(s.text.transformed(trans))
+            text = s.text.transformed(trans)
+            text.string = logic.line_net(text.string, mask)
+            c.cell.shapes(li).insert(text)
 
 
 def _place_cells(c: Canvas, plan: Floorplan, parts: list[logic.Part], sites: dict[str, Site]) -> None:

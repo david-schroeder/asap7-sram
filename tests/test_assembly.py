@@ -8,7 +8,6 @@ from conftest import needs_klayout, needs_pdk, without
 
 from asap7_sram import geom, macro_layout, tech, views
 from asap7_sram.cells import BITCELLS
-from asap7_sram.control import timing
 from asap7_sram.macro_layout import assembly, openroad
 from asap7_sram.macro_layout.floorplan import Seat
 from asap7_sram.verify import drc, lvs
@@ -72,7 +71,7 @@ def test_views_accept_the_layout(macro, tmp_path):
 @pytest.mark.parametrize("bits,arrays", [(15, [(64, 60, 0)]), (23, [(64, 48, 0), (64, 48, 1)])])
 def test_large_macro(tmp_path, bits, arrays):
     """256 words as one array, and as two with a spare bit."""
-    ly, built, ref = build(256, bits, timing(64))
+    ly, built, ref = build(256, bits)
     if len(arrays) == 1:
         assert [(built.plan.rows, built.plan.cols, 0)] == arrays
     else:

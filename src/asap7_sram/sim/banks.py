@@ -24,7 +24,7 @@ from .access import HOLD, KEPT, ROUTED, SETUP, SLEW, START, TAIL, Op
 
 SECTIONS = 3  # of the wire model per array that a line passes
 CLK_WIDTH = 312  # nm
-OFF_INPUT = 0.7  # fF of the AOI21x1 on `off` in every bit slice
+OFF_INPUT = 0.7  # fF of the AOI21x1 on `off` in every bit slice that is not modelled
 INPUT = 2.0  # fF that an array puts on ce, we and every address bit, and
 CLK_INPUT = 12.0  # on clk
 
@@ -54,17 +54,18 @@ class Result:
 
 
 def _bank_circuit(d: access._Deck, bank: Bank, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
-                  memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool) -> str:
+                  memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool, mask: int | None) -> str:
     """Adds the subcircuits of a bank and its start values. Returns its pins, which are also the nodes to connect."""
     own = access._Deck(d.vdd, d.level)
     own.lines = []
-    bit_slice = banks.bit_slice(bank, lvt)
-    access._circuit(own, rows, cols, bits, logic, memory, flip, wires, lvt, bit_slice)
-    own.add(f"coff off 0 {(access._um('off', wires) + cols * 0.216) * ROUTED[d.level]}f")
+    bit_slice = banks.bit_slice(bank, lvt, mask == 1)
+    access._circuit(own, rows, cols, bits, logic, memory, flip, wires, lvt, mask, bit_slice)
+    own.add(f"coff off 0 {(access._um('off', wires) + cols * 0.216) * ROUTED[d.level]}f",
+            f"coff_loads off 0 {(cols // MUX - len(bits)) * OFF_INPUT}f")
     inputs = [p for p in logic.pins if re.fullmatch(r"clk|ce|we|addr\d+", p)]
     lines = [p for p in bit_slice.pins if p.startswith("line")]
-    pins = " ".join([*inputs, *(f"wd{b}" for b in bits), *(f"{p}{b}" for p in lines for b in range(cols // MUX)),
-                     *(f"rd{b}" for b in range(cols // MUX) if bank.last)])
+    pins = " ".join([*inputs, *_data(bits, mask), *(f"{p}{b}" for p in lines for b in bits),
+                     *(f"rd{b}" for b in bits if bank.last)])
 
     inside, body = False, []
     for line in "\n".join(own.lines).splitlines():
@@ -80,6 +81,11 @@ def _bank_circuit(d: access._Deck, bank: Bank, rows: int, cols: int, bits: tuple
         inside = inside and not line.startswith(".ends")
     d.add(f".subckt bank{bank.index} {pins} vdd vss", *body, f".ends bank{bank.index}")
     return pins
+
+
+def _data(bits: tuple[int, ...], mask: int | None) -> list[str]:
+    """The inputs of the modelled bits. `mask` is how many bits share a bit of the write mask."""
+    return [*(f"wd{b}" for b in bits), *(f"mask{j}" for j in sorted({b // mask for b in bits} if mask else ()))]
 
 
 def _input_wires(d: access._Deck, inputs: list[str], count: int, level: str, pitch: float) -> None:
@@ -101,10 +107,10 @@ def _upper(inputs: list[str], count: int) -> range:
     return range(bits - Bank(0, count).address_bits, bits)
 
 
-def _clock(cycles: int, cycle: float) -> list[tuple[float, float]]:
+def _clock(cycles: int, cycle: float, high: float = 0.5) -> list[tuple[float, float]]:
     points = [(0.0, 0.0)]
     for i in range(cycles):
-        for t, v in ((START + i * cycle, 1), (START + (i + 0.5) * cycle, 0)):
+        for t, v in ((START + i * cycle, 1), (START + (i + high) * cycle, 0)):
             points += [(t - SLEW / 2, 1 - v), (t + SLEW / 2, v)]
     return points
 
@@ -128,38 +134,40 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
              bits: tuple[int, ...] | None = None, full: tuple[int, ...] | None = None, timing: Timing | None = None,
              vdd: float = 0.7, memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, level: str = "nominal", wires: dict[str, float] = LENGTHS, pitch: float = 5.6,
-             lvt: bool = False, logic: dict[int, control.Netlist] | None = None) -> Result:
+             lvt: bool = False, logic: dict[int, control.Netlist] | None = None, mask: int | None = None,
+             high: float = 0.5) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Their addresses are those of the macro. As in access.simulate only
-    the first and the last row of a bank can be addressed. `pitch` is the width of an array in um, and `logic` replaces
-    the control logic of some banks."""
+    the first and the last row of a bank can be addressed. `pitch` is the width of an array in um, `logic` replaces
+    the control logic of some banks, and `mask` and `high` are those of access.simulate."""
     n_bits, words, per_bank = cols // MUX, MUX * rows * count, MUX * rows
     bits = (0, n_bits - 1) if bits is None else bits
     full = tuple(range(count)) if full is None else full
-    real, mask = (0, rows - 1), sum(1 << b for b in bits)
+    real, modelled = (0, rows - 1), sum(1 << b for b in bits)
     if any(op.addr % per_bank // MUX not in real or op.addr // per_bank not in full for op in ops):
         raise ValueError(f"only the addresses of rows {real} in the banks {full} have real cells")
     memory = {per_bank * k + MUX * r + c: 0 for k in full for r in real for c in range(MUX)} | (memory or {})
     d = access._Deck(vdd, level)
     address_bits, ohm = words.bit_length() - 1, per_um(process(level).m4, 24)
-    inputs = ["clk", "ce", "we", *(f"addr{i}" for i in range(address_bits)), *(f"wd{b}" for b in bits)]
+    inputs = ["clk", "ce", "we", *(f"addr{i}" for i in range(address_bits)), *_data(bits, mask)]
+    timing = timing or control.timing(rows, cols)
     _input_wires(d, inputs, count, level, pitch)
     for k in range(count):
         bank = Bank(k, count)
         if k in full:
             own = {a - per_bank * k: v for a, v in memory.items() if a // per_bank == k}
-            n = (logic or {}).get(k) or banks.control_logic(rows, bank, timing or control.timing(rows), lvt)
-            pins = _bank_circuit(d, bank, rows, cols, bits, n, own, flip, wires, lvt).split()
+            n = (logic or {}).get(k) or banks.control_logic(rows, bank, timing, lvt, cols)
+            pins = _bank_circuit(d, bank, rows, cols, bits, n, own, flip, wires, lvt, mask).split()
             nodes = [f"{p}_{k}" if p in inputs else f"{p}_end" if p.startswith("line") and p[4] != str(k) else p
                      for p in pins]
             d.add(f"xbank{k} {' '.join(nodes)} vdd vss bank{k}")
         elif bank.last:
             d.add(control.spice_cells(gates := banks.bit_slice(bank, lvt), extracted=level != "low"),
                   gates.spice(access._inside(gates, wires, level)))
-            for b in range(n_bits):
+            for b in bits:
                 d.x("bit_slice", "vss", "vss", f"unused{b}", "vdd", "vdd", "vdd",
                     *(f"{p}{b}_end" for p in bank.ending()), f"rd{b}")
                 d.add(f"crd{b} rd{b} 0 {access.RD_LOAD}f")
-        for b in range(n_bits if not bank.last else 0):
+        for b in () if bank.last else bits:
             node = f"line{k}{b}"
             if k not in full:
                 d.add(f"r{node} vdd {node} 1")
@@ -170,10 +178,11 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
                        pitch / SECTIONS * ROUTED[level])
 
     stop = START + len(ops) * cycle + TAIL
-    d.source("clk", _clock(len(ops), cycle))
+    d.source("clk", _clock(len(ops), cycle, high))
     values = {"ce": lambda op: int(op.ce), "we": lambda op: int(op.we),
               **{f"addr{i}": lambda op, i=i: op.addr >> i & 1 for i in range(address_bits)},
-              **{f"wd{b}": lambda op, b=b: op.data >> b & 1 for b in bits}}
+              **{f"wd{b}": lambda op, b=b: op.data >> b & 1 for b in bits},
+              **{n: lambda op, j=int(n[4:]): op.mask >> j & 1 for n in _data(bits, mask) if n.startswith("mask")}}
     for name, value in values.items():
         d.source(name, access._wave(ops, value, cycle, setup, hold))
 
@@ -191,9 +200,9 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
     for i, op in enumerate(ops):
         edge = START + i * cycle
         end = edge + cycle + KEPT
-        expected = memory[op.addr] & mask if op.ce else last_word
+        expected = memory[op.addr] & modelled if op.ce else last_word
         if op.ce and op.we:
-            memory[op.addr] = op.data
+            memory[op.addr] = access.written(op, memory[op.addr], n_bits, mask)
         volts = {b: w.at(f"rd{b}", end) for b in bits}
         clear = all(not 0.1 * vdd < v < 0.9 * vdd for v in volts.values())
         changes = [t - edge for b in bits for rising in (True, False)
@@ -229,7 +238,7 @@ def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, co
     `bank` is addressed, no bank at all, and another bank whose number differs in one bit. This finds the setup and
     hold time of ce and the upper address bits much faster than whole accesses."""
     d = access._Deck(vdd, level)
-    logic = logic or banks.control_logic(rows, Bank(bank, count), control.timing(rows), lvt)
+    logic = logic or banks.control_logic(rows, Bank(bank, count), control.timing(rows, cols), lvt, cols)
     d.add(control.spice_cells(logic, extracted=level != "low"),
           replace(logic, name="control").spice(access._inside(logic, wires, level)))
     inputs = [p for p in logic.pins if re.fullmatch(r"clk|ce|we|addr\d+", p)]
