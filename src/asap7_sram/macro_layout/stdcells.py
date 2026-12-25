@@ -11,7 +11,7 @@ from functools import cache
 import klayout.db as kdb
 
 from .. import config, tech
-from ..control import SUFFIX
+from ..control import OUTPUTS, SUFFIX
 from ..geom import dbu
 from .floorplan import ROW, Rect
 
@@ -105,7 +105,7 @@ def lef(names: list[str]) -> str:
         out += [f"MACRO {c.name}", "  CLASS CORE ;", "  ORIGIN 0 0 ;", f"  SIZE {c.width / 1000} BY {ROW / 1000} ;",
                 "  SYMMETRY X Y ;", "  SITE cell ;"]
         for pin, (metal, area) in sorted(c.pins.items()):
-            direction = "OUTPUT" if pin in ("Y", "QN", "H") else "INPUT"
+            direction = "OUTPUT" if pin in OUTPUTS else "INPUT"
             out += [f"  PIN {pin}", f"    DIRECTION {direction} ;", "    PORT", f"      LAYER {metal.upper()} ;",
                     *(f"      RECT {um(r)} ;" for r in area), "    END", f"  END {pin}"]
         if c.blocked:

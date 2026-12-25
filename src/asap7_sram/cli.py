@@ -92,11 +92,14 @@ def cmd_datapath(args) -> int:
 def cmd_macro(args) -> int:
     cell = BITCELLS[args.cell]
     ly = geom.new_layout()
-    words, bits, count = args.words, args.bits, None
     if args.rows or args.cols:
-        words, bits, count = (args.rows or 16) * MUX, (args.cols or 32) // MUX, 1
+        words, bits, split = (args.rows or 16) * MUX, (args.cols or 32) // MUX, (1, 1)
+    else:
+        words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
+    number, count = split
     folder = config.BUILD / "openroad" / f"{words}x{bits}"  # of its own, so that several can be built at once
-    built = assembly.build(ly, cell, words, bits, control.timing(words // MUX), folder, args.lvt, count)
+    built = assembly.build(ly, cell, words, bits, control.timing(words // MUX // number), folder, args.lvt, count,
+                           number)
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
     print(f"{built.cell.name}: {built.width / 1000:.3f} x {built.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")

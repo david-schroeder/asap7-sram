@@ -93,7 +93,7 @@ def test_nothing_is_above_m4(eight):
 @pytest.mark.parametrize("words,bits,count", [(256, 8, 1), (256, 18, 1), (256, 19, 2), (256, 23, 2), (256, 36, 2),
                                               (256, 37, 4), (256, 57, 4), (256, 120, 8), (256, 144, 8)])
 def test_choice_of_the_split(words, bits, count):
-    assert assembly.split(words, bits) == count
+    assert assembly.split(words, bits) == (1, count)
 
 
 @pytest.mark.parametrize("words,bits", [(256, 145), (62, 8), (64, 0), (48, 8)])
