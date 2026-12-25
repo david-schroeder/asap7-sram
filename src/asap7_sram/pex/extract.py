@@ -21,7 +21,9 @@ Capacitance of gate and contacts is an estimate, see process.py. Facing shapes c
 by the height they share; shapes on top of each other are plate capacitors. Between a gate and the source,
 drain and contacts next to it there is a value per length, which the device model may partly contain.
 """
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import klayout.db as kdb
@@ -134,12 +136,12 @@ class _Union:
 
 
 class _Rect:
-    __slots__ = ("layer", "x0", "y0", "x1", "y1", "poly", "taps", "nodes", "used")
+    __slots__ = ("layer", "x0", "y0", "x1", "y1", "poly", "taps", "nodes", "used", "hidden")
 
     def __init__(self, layer, box, poly):
         self.layer, self.poly = layer, poly
         self.x0, self.y0, self.x1, self.y1 = box.left, box.bottom, box.right, box.top
-        self.taps, self.nodes, self.used = [], [], {}
+        self.taps, self.nodes, self.used, self.hidden = [], [], {}, False
 
     @property
     def flat(self) -> bool:
@@ -209,8 +211,9 @@ class _Extractor:
         self.same, self.wired = _Union(), _Union()  # one node; one net
         self.resistors: list[tuple[int, int, float, str]] = []
         self.caps: dict[tuple[int, int], float] = defaultdict(float)
-        self.seen: dict[tuple[int, int], float] = defaultdict(float)
+        self.seen: dict[tuple[int, int], float] = defaultdict(float)  # by roots of `wired`
         self.ground = self.node()
+        self.used: set[int] = set()  # nets that do not count as substrate
 
     # --- network ----------------------------------------------------------------------
 
@@ -385,7 +388,7 @@ class _Extractor:
         ohm = per_um(curve, width) * _NM / 1000
         for (p, a), (q, b) in zip(cut, cut[1:]):
             self.resistor(a, b, ohm * (q - p), r.layer)
-        r.nodes = cut
+        r.nodes, r.taps = cut, []
 
     # --- capacitance ------------------------------------------------------------------
 
@@ -410,15 +413,16 @@ class _Extractor:
     def cap(self, a, b, x, y, fF, view=1.0):
         """fF between rectangle `a` at (x, y) and `b`, or the substrate if `b` is None. `view` is 0.5 if
         `b` counts the same capacitance again from its side."""
-        if not fF:
+        if not fF or a.hidden and (b is None or b.hidden):
             return
-        wa = self.weights(a, x, y)
-        wb = ((self.ground, 1.0),) if b is None else self.weights(b, x, y)
-        self.seen[wa[0][0], wb[0][0]] += fF
+        substrate = ((self.ground, 1.0),)
+        wa = substrate if a.hidden else self.weights(a, x, y)
+        wb = substrate if b is None or b.hidden else self.weights(b, x, y)
+        self.seen[self.wired.find(wa[0][0]), self.wired.find(wb[0][0])] += fF
         for na, ta in wa:
             for nb, tb in wb:
                 if ta * tb:
-                    self.caps[na, nb] += fF * ta * tb * view
+                    self.caps[(na, nb) if na < nb else (nb, na)] += fF * ta * tb * view
 
     def cover(self, layers, flat, at, lo, hi):
         """Split the line from `lo` to `hi` (along x if `flat`, at the other coordinate `at`) by what lies
@@ -433,24 +437,29 @@ class _Extractor:
                       (at - reach, lo - reach, at + reach, hi + reach)
                 for r in self.index[layer].near(*box):
                     a, b, c, d = (r.x0, r.x1, r.y0, r.y1) if flat else (r.y0, r.y1, r.x0, r.x1)
-                    near.append((a, b, max(c - at, at - d, 0), r))
+                    near.append((a, b, max(c - at, at - d, 0), len(near), r))
             if not near:
                 continue
-            cuts = set()
-            for a, b, _, _ in near:
+            near.sort(key=lambda n: n[:2])
+            starts, cuts = [a for a, *_ in near], set()
+            for a, b, *_ in near:
                 cuts |= {a - reach, b + reach, a, b}
-                cuts |= {(b + c) / 2 for c, _, _, _ in near if 0 < c - b < 2 * reach}
-            out = []
+                cuts |= {(b + c) / 2 for c in starts[bisect_right(starts, b):bisect_left(starts, b + 2 * reach)]}
+            cuts = sorted(cuts)
+            out, close, count = [], [], 0  # `close` are those within reach of the piece, or not far behind it
             for p, q, r in parts:
                 if r is not None:
                     out.append((p, q, r))
                     continue
-                edges = [p, *sorted(c for c in cuts if p < c < q), q]
+                edges = [p, *cuts[bisect_right(cuts, p):bisect_left(cuts, q)], q]
                 for u, v in zip(edges, edges[1:]):
                     m = (u + v) / 2
-                    dist, _, best = min(((max(a - m, m - b, 0), off, k) for k, (a, b, off, _) in enumerate(near)),
-                                        default=None)
-                    out.append((u, v, near[best][3] if dist <= reach else None))
+                    while count < len(near) and starts[count] - m <= reach:
+                        close.append(near[count])
+                        count += 1
+                    close = [n for n in close if m - n[1] <= reach]
+                    best = min(close, key=lambda n: (max(n[0] - m, m - n[1], 0), *n[2:4]), default=None)
+                    out.append((u, v, best and best[4]))
             parts = out
             if all(r is not None for _, _, r in parts):
                 break
@@ -673,15 +682,23 @@ class _Extractor:
                  for n in (ckt.each_net() if ckt else ())}
         return devices, {root: given[cid] for root, cid in names.items()}
 
+    def hide(self, choose: Callable[[list[tuple[str, str, str, str]]], set[str]] | None) -> None:
+        """Find what is not substrate: nets with a transistor, but for those that `choose` picks, or with a label."""
+        devices, names = self.named
+        ends = [(ch.layer, *(self.wired.find(n) for n in nodes)) for _, ch, _, _, *nodes in devices]
+        nets = choose([(model, *(names[root] for root in roots)) for model, *roots in ends]) if choose else ()
+        self.used = {root for _, *roots in ends for root in roots if names[root] not in nets}
+        self.used |= {self.wired.find(n) for nodes in self.labels.values() for n in nodes}
+        for r in (*(r for layer in (*CONTACTS, *METALS) for r in self.rects[layer]), *self.diffusion):
+            r.hidden = self.wired.find(r.nodes[0][1]) not in self.used
+
     def result(self) -> Extraction:
-        devices, names = self._names()
-        used = {self.wired.find(n) for *_, d, g, s in devices for n in (d, g, s)}
+        devices, names = self.named
         for text, nodes in self.labels.items():
             pieces = set()
             for n in nodes:
                 root = self.wired.find(n)
                 names.setdefault(root, text)
-                used.add(root)
                 if root not in pieces or text in SUPPLIES:
                     self.same.join(n, nodes[0])
                 pieces.add(root)
@@ -692,7 +709,7 @@ class _Extractor:
         def name(n):
             root = self.same.find(n)
             if root not in label:
-                whole = names.get(self.wired.find(n)) if self.wired.find(n) in used else None
+                whole = names.get(self.wired.find(n)) if self.wired.find(n) in self.used else None
                 if root in port:
                     label[root] = port[root]
                 elif whole is None:
@@ -703,17 +720,22 @@ class _Extractor:
                 net[label[root]] = whole if whole and label[root] != GROUND else GROUND
             return label[root]
 
+        def net_of(root):
+            whole = names.get(root) if root in self.used else None
+            return whole if whole and root != self.wired.find(self.ground) else GROUND
+
         resistors = [(name(a), name(b), r, layer) for a, b, r, layer in self.resistors]
         resistors = [r for r in resistors if r[0] != r[1]]
         caps: dict[tuple[str, str], float] = defaultdict(float)
-        for (a, b), c in self.caps.items():
+        while self.caps:  # both at once would take much memory
+            (a, b), c = self.caps.popitem()
             p, q = sorted((name(a), name(b)))
             if p != q:
                 caps[p, q] += c
         seen: dict[str, float] = defaultdict(float)
         for (a, b), c in self.seen.items():
-            if net[name(a)] != net[name(b)]:
-                seen[net[name(a)]] += c
+            if net_of(a) != net_of(b):
+                seen[net_of(a)] += c
         where = {}
         for layer in (*CONTACTS, *METALS):
             for r in self.rects[layer]:
@@ -730,10 +752,15 @@ class _Extractor:
 
 
 def extract(layout: kdb.Layout, top: kdb.Cell, proc: Process | None = None, step: float = 216.0,
-            contacts: bool = True) -> Extraction:
-    """Extract `top`. With contacts=False only M1 to M4 have capacitance, over a bare substrate."""
+            contacts: bool = True,
+            hide: Callable[[list[tuple[str, str, str, str]]], set[str]] | None = None) -> Extraction:
+    """Extract `top`. With contacts=False only M1 to M4 have capacitance, over a bare substrate. `hide` gets the model,
+    drain, gate and source of all transistors and picks nets that nobody needs. They count as substrate, like those
+    without a transistor or a label, which saves most of the memory for a large array."""
     e = _Extractor(layout, top, proc or process(), step, contacts)
     e.build()
+    e.named = e._names()
+    e.hide(hide)
     e._metal()
     if contacts:
         e._contact_caps()
