@@ -3,9 +3,11 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, macro, macro_layout, pex, render, tech, views
+from . import array, config, control, geom, macro, macro_layout, pex, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
+from .circuits import MUX
+from .macro_layout import assembly
 from .pex import spice
 from .sim import margins, models, path
 from .verify import drc, lvs
@@ -90,15 +92,20 @@ def cmd_datapath(args) -> int:
 def cmd_macro(args) -> int:
     cell = BITCELLS[args.cell]
     ly = geom.new_layout()
-    built = macro_layout.build(ly, cell, args.rows, args.cols, folder=config.BUILD / "openroad")
+    words, bits, count = args.words, args.bits, None
+    if args.rows or args.cols:
+        words, bits, count = (args.rows or 16) * MUX, (args.cols or 32) // MUX, 1
+    folder = config.BUILD / "openroad" / f"{words}x{bits}"  # of its own, so that several can be built at once
+    built = assembly.build(ly, cell, words, bits, control.timing(words // MUX), folder, args.lvt, count)
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
-    print(f"{built.cell.name}: {built.plan.width / 1000:.3f} x {built.plan.height / 1000:.3f} um, "
+    print(f"{built.cell.name}: {built.width / 1000:.3f} x {built.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
+    print("  " + assembly.summary(built))
     wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
     described = macro_layout.description(built)
     print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
     print(f"  the views are not for use: {described.made_up} is made up")
-    return _check(gds, ly, built.cell, *macro_layout.reference(built, cell))
+    return _check(gds, ly, built.cell, *assembly.reference(built, cell))
 
 
 def cmd_margins(args) -> int:
@@ -217,11 +224,17 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=6)
         if fn is cmd_array:
             p.add_argument("--dummies", type=int, default=1, help="dummy rows and columns per side")
-        if fn in (cmd_path, cmd_datapath, cmd_macro):
+        if fn in (cmd_path, cmd_datapath):
             p.add_argument("--rows", type=int, default=16)
             p.add_argument("--cols", type=int, default=32)
         if fn is cmd_datapath:
             p.add_argument("--masked", action="store_true", help="with a write mask, one bit of it per bit of data")
+        if fn is cmd_macro:
+            p.add_argument("--words", type=int, default=64)
+            p.add_argument("--bits", type=int, default=8)
+            p.add_argument("--rows", type=int, help="with this or --cols, one array of that size")
+            p.add_argument("--cols", type=int)
+            p.add_argument("--lvt", action="store_true", help="low threshold cells on the critical path")
         if fn is cmd_path:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):

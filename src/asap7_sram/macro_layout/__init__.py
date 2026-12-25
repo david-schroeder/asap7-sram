@@ -1,5 +1,6 @@
-"""The finished macro: the data path of macro.py, the control logic and the bit slices of control.py made of the
-PDK's RVT standard cells, the wires between them, supplies and pins.
+"""One array with everything it needs: the data path of macro.py, the control logic and the bit slices of control.py
+made of the PDK's standard cells, the wires between them, supplies and pins. That is a finished macro, or a part of
+a larger one, see assembly.py.
 
 Everything follows from the netlists. floorplan.py lays out the cell rows around the data path, logic.py puts
 the bit slices next to their sense lines, and OpenROAD places the control logic and routes, see openroad.py. The
@@ -17,18 +18,25 @@ import klayout.db as kdb
 from .. import macro, tech, views
 from ..cells import Bitcell
 from ..circuits import MUX
-from ..control import Timing
+from ..control import SUFFIX, Timing
 from ..geom import Canvas, dbu
 from . import floorplan, logic, openroad, stdcells
-from .floorplan import CPP, ROW, TAP, Floorplan, Rect
-from .openroad import RoutingFailed, Site, Wire
+from .floorplan import CPP, ROW, TAP, Floorplan, Rect, Seat
+from .openroad import NoRoom, Site, Wire
 
-FILL = 0.88  # most of the cell rows' width that the control logic may take
-# Placements to try until one can be routed, as (density, seed). If none can, the macro gets another cell row.
-ATTEMPTS = ((0.9, 1), (0.9, 2), (1.0, 1))
+# Most of the cell rows' width that the control logic may take, and the placements to try until one can be routed, as
+# (density, seed). If none can, the macro gets another cell row.
+FILL, ATTEMPTS = 0.88, ((0.9, 1), (0.9, 2), (1.0, 1))
+# With 64 rows the 16 address lines need more wiring: at 0.81 no placement could be routed. In a macro of its own such
+# an array also has all inputs coming from the right edge, and 0.7 was too much as well.
+FILL_64, FILL_64_ALONE = 0.7, 0.6
+# Cells do not start before this where the 16 address lines of 64 rows end. The latches have M2 of their own, and one of
+# them next to the lines leaves several no way out: in larger macros 8 of 9 placements could not be routed without the
+# lane, and all of 23 with it.
+LANE = 4 * CPP
 EXTRA_ROWS = 2  # so often
 MOST_ROWS = 40  # below the wordline drivers, far more than any size needs
-ITERATIONS = 25  # of the router
+ITERATIONS = 10  # of the router. Placements that can be routed took up to 9
 
 # Round numbers that nobody can take for results, until the macro has been simulated with its wires
 _NO_TIMING = views.Timing(
@@ -47,6 +55,27 @@ class MacroLayout:
     routes: dict[str, Wire]
     fill: float  # share of the cell rows' width that standard cells take, taps and fillers not counted
 
+    @property
+    def words(self) -> int:
+        return self.plan.rows * MUX
+
+    @property
+    def bits(self) -> int:
+        return self.plan.cols // MUX
+
+    @property
+    def bottom_rows(self) -> int:
+        """Cell rows below the wordline drivers."""
+        return sum(r.x0 == 0 for r in self.plan.cell_rows)
+
+    @property
+    def width(self) -> float:
+        return self.plan.width
+
+    @property
+    def height(self) -> float:
+        return self.plan.height
+
     def wires(self) -> dict[str, dict[str, float]]:
         """um of each metal per net, from the end of the data path's lines on."""
         out = {}
@@ -58,49 +87,65 @@ class MacroLayout:
             out[net] = {m: round(length[m] / 1000, 3) for m in sorted(length)}
         return out
 
+    def length(self, pin: str) -> float:
+        """um from a pin to its cells, all metals together."""
+        return sum(self.wires()[pin].values())
+
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing = Timing(),
-          name: str | None = None, folder: Path | None = None) -> MacroLayout:
-    """Macro with rows * 4 words of cols / 4 bits. `folder` keeps the files of OpenROAD."""
+          name: str | None = None, folder: Path | None = None, lvt: bool = False, seat: Seat | None = None,
+          bottom_rows: int = 1) -> MacroLayout:
+    """One array with rows * 4 words of cols / 4 bits: a macro, or with a `seat` a part of a larger one. `folder` keeps
+    the files of OpenROAD, `lvt` puts LVT cells on the critical path, and `bottom_rows` is the least number of cell
+    rows below the wordline drivers."""
     if rows > 64:
         raise ValueError("macros have up to 64 rows: with more, XA enters on M4, which logic.lines does not look at")
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
-            return build(layout, bitcell, rows, cols, timing, name, Path(tmp))
+            return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows)
     folder.mkdir(parents=True, exist_ok=True)
-    datapath = macro.datapath(layout, bitcell, rows, cols)
+    datapath = layout.cell(f"datapath_{rows}x{cols}") or macro.datapath(layout, bitcell, rows, cols)
     bits = cols // MUX
-    parts = logic.parts(rows, bits, timing)
+    parts = logic.parts(rows, bits, timing, lvt)
     cells = {k: v for part in parts for k, v in part.cells().items()}
     needed = sum(stdcells.cell(c).width for c in parts[0].cells().values())
+    most = FILL if rows < 64 else FILL_64 if seat else FILL_64_ALONE
 
     failed = []
-    for bottom_rows in range(1, MOST_ROWS + 1):
-        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows)
-        nets = logic.connect(parts)
+    for bottom_rows in range(bottom_rows, MOST_ROWS + 1):
+        plan = floorplan.make(bitcell, datapath, rows, cols, bottom_rows, seat)
+        nets = logic.connect(parts, seat)
         joints = logic.lines(datapath, plan, nets)
         for net, line in joints.items():
             nets[net].pin = line
         sites = logic.place_bits(plan, parts, nets)
-        free = range(min(s.row for s in sites.values()))
-        if needed > FILL * sum(plan.cell_rows[k].x1 - plan.cell_rows[k].x0 - TAP for k in free):
+        free = {k: plan.cell_rows[k].x0 + TAP for k in range(min(s.row for s in sites.values()))}
+        if rows >= 64:
+            ends = [rect for net, (_, rect) in joints.items() if net.startswith(("XA", "XB"))]
+            for k in free:
+                y = plan.cell_rows[k].y
+                if any(rect[1] < y + ROW and rect[3] > y for rect in ends):
+                    free[k] += LANE
+        if needed > most * sum(plan.cell_rows[k].x1 - x for k, x in free.items()):
             continue
-        for net, pin in logic.macro_pins(plan, parts, nets, sites).items():
+        for net, pin in logic.macro_pins(plan, parts, nets, sites, seat).items():
             nets[net].pin = pin
+        if rows >= 64:
+            sites |= logic.place_drivers(plan, parts, nets)
         supplies = list(_supplies(plan))
         try:
-            placed, routes = _place_and_route(folder, plan, cells, nets, sites, free, supplies)
+            placed, routes = _place_and_route(folder, plan, parts, nets, sites, free, supplies, seat)
             break
-        except RoutingFailed as error:
+        except NoRoom as error:
             failed.append(f"with {bottom_rows} rows below the wordline drivers:\n{error}")
             if len(failed) > EXTRA_ROWS:
-                raise RoutingFailed("\n".join(failed))
+                raise NoRoom("\n".join(failed))
     else:
         raise ValueError(f"the control logic does not fit into {MOST_ROWS} rows")
 
     c = Canvas(layout, name or f"asram_{rows * MUX}x{bits}")
     _place_datapath(c, datapath, plan)
-    _place_cells(c, plan, cells, placed)
+    _place_cells(c, plan, parts, placed)
     _fill_gaps(c, datapath, plan)
     for net, layer, rect in supplies:
         c.rect(layer, *rect)
@@ -113,13 +158,13 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
                 c.rect(metal, rect[0], rect[1] - 5, *rect[2:])
         else:
             pins[net] = (rect,)
+            c.label(metal, (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2, net)
     for route in routes.values():
         for layer, rect in route.shapes:
             c.rect(layer, *rect)
     for net in stdcells.SUPPLIES:
         pins[net] = tuple(rect for n, rect in plan.m4_straps() if n == net)
-    for net, rects in pins.items():
-        x0, y0, x1, y1 = rects[0]
+        x0, y0, x1, y1 = pins[net][0]
         c.label("m4", (x0 + x1) / 2, (y0 + y1) / 2, net)
     c.rect("boundary", 0, 0, plan.width, plan.height)
 
@@ -128,18 +173,24 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
                        sum(stdcells.cell(k).width for k in cells.values()) / room)
 
 
-def _place_and_route(folder: Path, plan: Floorplan, cells: dict[str, str], nets: dict[str, openroad.Net],
-                     fixed: dict[str, Site], free: range,
-                     supplies: list[tuple[str, str, Rect]]) -> tuple[dict[str, Site], dict[str, Wire]]:
-    """The first placement that can be routed, with its wires."""
-    failed = []
+def _place_and_route(folder: Path, plan: Floorplan, parts: list[logic.Part], nets: dict[str, openroad.Net],
+                     fixed: dict[str, Site], free: dict[int, float], supplies: list[tuple[str, str, Rect]],
+                     seat: Seat | None) -> tuple[dict[str, Site], dict[str, Wire]]:
+    """The first placement that can be routed, with its wires. The pins of a seated array follow the cells."""
+    cells = {k: v for part in parts for k, v in part.cells().items()}
+    failed, below = [], [n for n in nets.values() if not n.pin]
     for density, seed in ATTEMPTS:
-        placed = openroad.place(folder, plan, cells, nets, fixed, free, density, seed)
+        for net in below:
+            net.pin = None
         try:
+            placed = openroad.place(folder, plan, cells, nets, fixed, free, density, seed)
+            if seat:
+                for net, pin in logic.pins_below(plan, parts, nets, placed).items():
+                    nets[net].pin = pin
             return placed, openroad.route(folder, plan, cells, nets, placed, supplies, ITERATIONS)
-        except RoutingFailed as error:
+        except NoRoom as error:
             failed.append(f"  density {density}, seed {seed}: {error}")
-    raise RoutingFailed("\n".join(failed))
+    raise NoRoom("\n".join(failed))
 
 
 def reference(built: MacroLayout, bitcell: type[Bitcell]) -> tuple[list, list[str]]:
@@ -161,8 +212,8 @@ def write_wires(built: MacroLayout, path: Path) -> Path:
 
 def description(built: MacroLayout) -> views.Macro:
     """What the views need to know. Outline and pins are those of the layout, all timing and power is made up."""
-    m = views.Macro(built.cell.name, built.plan.rows * MUX, built.plan.cols // MUX, built.plan.width,
-                    built.plan.height, (), _NO_TIMING, _NO_POWER, made_up="all timing and power")
+    m = views.Macro(built.cell.name, built.words, built.bits, built.width, built.height, (), _NO_TIMING, _NO_POWER,
+                    made_up="all timing and power")
     return replace(m, pins=tuple(views.Pin(n, built.pins[n]) for n in m.pin_names()))
 
 
@@ -197,14 +248,17 @@ def _place_datapath(c: Canvas, datapath: kdb.Cell, plan: Floorplan) -> None:
             c.cell.shapes(li).insert(s.text.transformed(trans))
 
 
-def _place_cells(c: Canvas, plan: Floorplan, cells: dict[str, str], sites: dict[str, Site]) -> None:
+def _place_cells(c: Canvas, plan: Floorplan, parts: list[logic.Part], sites: dict[str, Site]) -> None:
     """The cells, a tap at the left end of every row, and fillers in between."""
-    def put(kind: str, x: float, row: floorplan.CellRow, mirrored: bool = False) -> float:
-        name = kind + stdcells.SUFFIX
+    cells = {k: v for part in parts for k, v in part.cells().items()}
+    thresholds = {k: v for part in parts for k, v in part.thresholds().items()}
+
+    def put(kind: str, x: float, row: floorplan.CellRow, mirrored: bool = False, vt: str = "rvt") -> float:
+        name = kind + SUFFIX[vt]
         cell = c.layout.cell(name)
         if cell is None:
             cell = c.layout.create_cell(name)
-            cell.copy_tree(stdcells.gds().cell(name))
+            cell.copy_tree(stdcells.gds(vt).cell(name))
         width = stdcells.cell(kind).width
         # klayout mirrors about the x axis first, then rotates
         c.cell.insert(kdb.CellInstArray(cell.cell_index(), kdb.Trans(
@@ -214,14 +268,14 @@ def _place_cells(c: Canvas, plan: Floorplan, cells: dict[str, str], sites: dict[
 
     for k, row in enumerate(plan.cell_rows):
         x = put("TAPCELL", row.x0, row)
-        here = sorted((s.x, cells[n], s.mirrored) for n, s in sites.items() if s.row == k)
-        for start, kind, mirrored in [*here, (row.x1, "", False)]:
+        here = sorted((s.x, cells[n], s.mirrored, thresholds[n]) for n, s in sites.items() if s.row == k)
+        for start, kind, *how in [*here, (row.x1, "")]:
             while x < start:
                 x = put("FILLER" if start - x >= 2 * CPP else "FILLERxp5", x, row)
             if x != start or start % CPP != row.x0 % CPP:
                 raise ValueError(f"cells overlap in row {k} at x = {start}")
             if kind:
-                x = put(kind, x, row, mirrored)
+                x = put(kind, x, row, *how)
 
 
 def _fill_gaps(c: Canvas, datapath: kdb.Cell, plan: Floorplan) -> None:
@@ -233,12 +287,17 @@ def _fill_gaps(c: Canvas, datapath: kdb.Cell, plan: Floorplan) -> None:
     # up to the shorter column blocks, which end within one row above the longest
     gap = kdb.Region(kdb.Box(dbu(x0), dbu(y0), dbu(x1), dbu(y1 + ROW))) - drawn
     seam = kdb.Region(kdb.Box(*map(dbu, plan.seam())))
-    empty = gap + seam
-    box = empty.bbox()
+    fill(c, gap + seam, plan.origin[1])
+    c.cell.shapes(ly.layer(*tech.LAYERS["gcut"])).insert(seam)
+
+
+def fill(c: Canvas, empty: kdb.Region, fin: float) -> None:
+    """Fins and gates on their grids in an empty region. One of the fins is centred on y = `fin`."""
+    box, nm = empty.bbox(), dbu(1)
     gates = kdb.Region([kdb.Box(dbu(CPP * k + 17), box.bottom, dbu(CPP * k + 37), box.top)
-                        for k in range(math.floor(plan.width / CPP))])
-    first = plan.origin[1] % tech.FIN_PITCH
+                        for k in range(math.floor(box.left / nm / CPP), math.ceil(box.right / nm / CPP))])
+    lowest, highest = (math.floor((y / nm - fin) / tech.FIN_PITCH) for y in (box.bottom, box.top))
     fins = kdb.Region([kdb.Box(box.left, dbu(y - 3.5), box.right, dbu(y + 3.5))
-                       for y in (first + tech.FIN_PITCH * k for k in range(math.ceil(y1 / tech.FIN_PITCH) + 9))])
-    for layer, region in (("gate", gates & empty), ("fin", fins & empty), ("gcut", seam)):
-        c.cell.shapes(ly.layer(*tech.LAYERS[layer])).insert(region.merged())
+                       for y in (fin + tech.FIN_PITCH * k for k in range(lowest, highest + 2))])
+    for layer, region in (("gate", gates), ("fin", fins)):
+        c.cell.shapes(c.layout.layer(*tech.LAYERS[layer])).insert((region & empty).merged())

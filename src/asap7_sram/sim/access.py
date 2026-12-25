@@ -169,9 +169,9 @@ def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list
 
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
-             memory: dict[int, int], flip: bool, wires: dict[str, float]) -> None:
+             memory: dict[int, int], flip: bool, wires: dict[str, float], lvt: bool) -> None:
     n_bits, v, extracted = cols // MUX, values(d.level), d.level != "low"
-    bit_slice = control.bit_slice()
+    bit_slice = control.bit_slice(lvt)
     d.add(path.block_spice(d.level), path.cell_spice(d.level),
           *(path.amp_spice(d.level, path.OFFSET, b).replace(SENSE_AMP.name, f"{SENSE_AMP.name}{b}") for b in (0, 1)),
           SENSE_AMP.spice(), control.spice_cells(logic, bit_slice, extracted=extracted),
@@ -312,9 +312,10 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
-             wires: dict[str, float] = LENGTHS) -> Result:
+             wires: dict[str, float] = LENGTHS, lvt: bool = False) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
-    `memory` is what they hold at the start, by address; `logic` replaces the control logic. `level` picks the
+    `memory` is what they hold at the start, by address; `logic` replaces the control logic, and `lvt` puts LVT cells
+    on the critical path of the bit slices and of the control logic, if that is not replaced. `level` picks the
     wires, one of pex.process.LEVELS, and `wires` has the length of each in um. `high` is the part of a cycle that
     clk is high."""
     n_bits = cols // MUX
@@ -325,7 +326,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
     mask = sum(1 << b for b in bits)
     memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
     d = _Deck(vdd, level)
-    _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip, wires)
+    _circuit(d, rows, cols, bits, logic or control.control(rows, lvt=lvt), memory, flip, wires, lvt)
 
     stop = START + len(ops) * cycle + TAIL
     clock = [(0.0, 0.0)]

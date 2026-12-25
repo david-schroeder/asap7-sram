@@ -1,4 +1,5 @@
 """The standard cells of a macro as one netlist, and their places next to the data path."""
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -12,15 +13,20 @@ from ..geom import dbu
 from ..verify.lvs import Mos
 from ..views import M4_TRACK
 from . import stdcells
-from .floorplan import BIT, ROW, TAP, Floorplan, Rect
-from .openroad import Net, Site
+from .floorplan import BIT, CPP, ROW, TAP, Floorplan, Rect, Seat
+from .openroad import M3_OFFSET, TRACK, Net, Site
 
 # In the layout of these cells the netlist's stack of transistors is upside down, see INPUT_ORDER_DIFFERS there.
 # All their inputs do the same, so the logic is right, but LVS needs the order as drawn.
 REVERSED_INPUTS = {"AND4x1": "ABCD"}
 
 PIN_LENGTH = 84  # nm of M4 at the edge of the macro
+PIN_BELOW = 60  # nm of M3 at the lower edge of an array that is part of a larger macro
+CLOCKS = {"clk": "clk", "clk_bits": "clk"}  # pins of such an array. The bit slices get a way of their own for clk
 CONTACT = 45  # nm that the data path's lines are continued into the cell rows
+# Lines over all columns that a read waits for, by the row that their drivers get, from the top. In 64 rows the placer
+# puts these up to 8 um away, where there is room, and that much of 18 nm wide wire costs more than the gates before it.
+URGENT = ("PCHB", "SPCB", "SAE"), ("YB0", "YB1", "YB2", "YB3")
 LANDING = 40  # nm from the cell rows to the control lines' ends. M1 needs 25 from rail to line and 5 past a via.
 
 
@@ -39,6 +45,9 @@ class Part:
     def cells(self) -> dict[str, str]:
         return {self.prefix + g.name: g.cell for g in self.netlist.gates}
 
+    def thresholds(self) -> dict[str, str]:
+        return {self.prefix + g.name: g.vt for g in self.netlist.gates}
+
     def ends(self) -> Iterator[tuple[str, str, str]]:
         """(net, cell instance, pin) for every pin of every cell."""
         for g in self.netlist.gates:
@@ -55,13 +64,13 @@ class Part:
                 for m in replace(self.netlist, gates=gates).devices()]
 
 
-def parts(rows: int, bits: int, timing: Timing = Timing()) -> list[Part]:
+def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = False) -> list[Part]:
     """The control logic, then the bit slices. The names are those of the data path and of the macro's pins."""
-    n = control(rows, timing)
+    n = control(rows, timing, lvt)
     names = {"ce": "ce_in", "we": "we_in"}
     names |= {p: f"addr_in[{p[4:]}]" for p in n.pins if re.fullmatch(r"addr\d+", p)}
     return [Part("ctl_", n, names),
-            *(Part(f"bit{i}_", bit_slice(), {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
+            *(Part(f"bit{i}_", bit_slice(lvt), {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
                                              **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB")}})
               for i in range(bits))]
 
@@ -73,10 +82,12 @@ def pin_names(all_parts: list[Part]) -> list[str]:
             *(f"{s}[{i}]" for i in range(len(all_parts) - 1) for s in ("wd_in", "rd_out"))]
 
 
-def connect(all_parts: list[Part]) -> dict[str, Net]:
+def connect(all_parts: list[Part], seat: Seat | None = None) -> dict[str, Net]:
     nets: dict[str, Net] = {}
     for part in all_parts:
         for net, cell, pin in part.ends():
+            if seat and net == "clk" and part is not all_parts[0]:
+                net = "clk_bits"
             nets.setdefault(net, Net()).ends.append((cell, pin))
     return nets
 
@@ -175,9 +186,48 @@ def _place_bit(plan: Floorplan, part: Part, nets: dict[str, Net], free: set[int]
     return best[1]
 
 
-def macro_pins(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net],
+def place_drivers(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net]) -> dict[str, Site]:
+    """The drivers of the URGENT lines in the rows right below these."""
+    top = max(k for k, r in enumerate(plan.cell_rows) if r.x0 == plan.corner)
+    control, sites = all_parts[0], {}
+    for row, lines in zip(range(top, 0, -1), URGENT):
+        wanted, free = [], plan.corner + TAP
+        for g in control.netlist.gates:
+            if g.nets.get("Y") in lines:
+                x0, _, x1, _ = nets[g.nets["Y"]].pin[1]
+                wanted.append(((x0 + x1) / 2 - stdcells.cell(g.cell).point("Y")[0], control.prefix + g.name, g.cell))
+        for x, name, kind in sorted(wanted):
+            x = max(free, plan.corner + CPP * round((x - plan.corner) / CPP))
+            sites[name], free = Site(row, x, False), x + stdcells.cell(kind).width
+        if free > plan.width:
+            raise ValueError("no room for the drivers of the column circuits below them")
+    return sites
+
+
+def pins_below(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net],
                sites: dict[str, Site]) -> dict[str, tuple[str, Rect]]:
-    """Pins on M4 at the right edge: those of the bits next to their cells, the others spread out below."""
+    """Pins of an array in a larger macro, on M3 at the lower edge and as near to their cells as possible."""
+    cells = {k: v for part in all_parts for k, v in part.cells().items()}
+    tracks = [x for x in range(M3_OFFSET, math.floor(plan.width), TRACK)
+              if all(abs(x - s.x) > s.width / 2 + TRACK for s in plan.straps)]
+    names = [n for n in pin_names(all_parts) if n not in CLOCKS and not n.startswith(("wd_in", "rd_out"))]
+    control = all_parts[0]
+    starts = {control.prefix + g.name for g in control.netlist.gates if "set_n" in g.nets.values()}
+    out = {}
+    for name in [*CLOCKS, *names]:  # the clock first, so that it gets the best place
+        # Of the control logic's clocks, the one that starts an access counts
+        ends = [e for e in nets[name].ends if e[0] in starts] or nets[name].ends
+        middle = sum(_point(plan, cells[c], pin, sites[c])[0] for c, pin in ends) / len(ends)
+        x = min(tracks, key=lambda t: abs(t - middle))
+        tracks = [t for t in tracks if abs(t - x) > TRACK]
+        out[name] = "m3", (x - 9, 0, x + 9, PIN_BELOW)
+    return out
+
+
+def macro_pins(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net], sites: dict[str, Site],
+               seat: Seat | None = None) -> dict[str, tuple[str, Rect]]:
+    """Pins on M4 at the right edge: those of the bits next to their cells, or where they cross the next array. In a
+    macro of one array the others are spread out below."""
     names, bits = pin_names(all_parts), len(all_parts) - 1
     cells = {k: v for part in all_parts for k, v in part.cells().items()}
     tracks = plan.m4_tracks(M4_TRACK, plan.height - M4_TRACK)  # a via on the outermost would leave the macro
@@ -190,9 +240,16 @@ def macro_pins(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net],
         out[name] = "m4", (plan.width - PIN_LENGTH, y - 12, plan.width, y + 12)
 
     for name in names[-2 * bits:]:
+        if seat is Seat.INNER:
+            signal, bit = name.rstrip("]").split("[")
+            _, y0, x1, y1 = plan.crossing(signal, int(bit))
+            out[name] = "m4", (x1 - PIN_LENGTH, y0, x1, y1)
+            continue
         cell, pin = nets[name].ends[0]
         _, y = _point(plan, cells[cell], pin, sites[cell])
         add(name, min(tracks, key=lambda t: abs(t - y)))
+    if seat:
+        return out
     lowest, others, below = min(plan.cell_rows[s.row].y for s in sites.values()), names[:-2 * bits], []
     for t in tracks:
         if t < lowest - M4_TRACK / 2 and (not below or t - below[-1] > M4_TRACK):
