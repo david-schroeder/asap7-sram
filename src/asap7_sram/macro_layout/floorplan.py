@@ -23,7 +23,8 @@ Coordinates are nm, with the lower left corner of the macro at (0, 0). The data 
 """
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 
 import klayout.db as kdb
 
@@ -31,6 +32,7 @@ from .. import tech
 from ..cells import Bitcell, load_block
 from ..cells.periphery import BIT
 from ..cells.sense_amp import END_CELL
+from ..circuits import MUX
 from ..geom import dbu
 from ..macro import COLUMN_BLOCKS
 from ..views import M4_TRACK, M4_WIDE_SPACE, PDN_PITCH, PDN_STRIPE
@@ -46,8 +48,19 @@ GAP = 150  # least height between the column blocks and the cells, for wires to 
 M3_STRAP = 36  # wide, as in the array
 M4_STRAP = 120
 M4_STRAPS = {"VSS": 96, "VDD": 624}  # lower edges, repeated with the pitch of a bit
+# M4 tracks within a bit on which the lines of one array cross another. They keep clear of the supplies, of the
+# write lines and of each other's neighbouring tracks
+CROSSING = {"wd_in": 300, "rd_out": 828}
 
 Rect = tuple[float, float, float, float]
+
+
+class Seat(Enum):
+    """Where an array sits in a macro of several. Its bits leave at its right edge, and all other inputs come from
+    below on M3."""
+    EDGE = "at the edge of the macro"
+    CROSSED = "at the edge of the macro, with the bits of another array crossing it"
+    INNER = "next to a crossed array"
 
 
 @dataclass(frozen=True)
@@ -87,6 +100,7 @@ class Floorplan:
     drivers: float  # y, lower edge of the wordline drivers
     cell_rows: tuple[CellRow, ...]
     straps: tuple[Strap, ...]
+    crossings: tuple[Rect, ...] = ()  # M4 that belongs to another array
 
     def blocks(self) -> list[Rect]:
         """What the data path covers."""
@@ -114,11 +128,18 @@ class Floorplan:
         straps = [r for _, r in self.m4_straps()]
         lower = [M4_TRACK * k for k in range(math.ceil(y0 / M4_TRACK), math.floor(y1 / M4_TRACK))]
         half = M4_TRACK / 2
-        return [y + half / 2 for y in lower
+        free = [y + half / 2 for y in lower
                 if all(y + half + M4_WIDE_SPACE <= a or y >= b + M4_WIDE_SPACE for _, a, _, b in straps)]
+        return [y for y in free if all(abs(y - (a + b) / 2) > M4_TRACK for _, a, _, b in self.crossings)]
+
+    def crossing(self, signal: str, bit: int) -> Rect:
+        """The line on which `signal` of this bit crosses an array."""
+        y = self.origin[1] + BIT * bit + CROSSING[signal]
+        return 0, y - M4_TRACK / 4, self.width, y + M4_TRACK / 4
 
 
-def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, bottom_rows: int) -> Floorplan:
+def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, bottom_rows: int,
+         seat: Seat | None = None) -> Floorplan:
     """Floorplan with `bottom_rows` cell rows below the wordline drivers."""
     layer = datapath.layout().layer(*tech.LAYERS["boundary"])
     outline = kdb.Region(datapath.begin_shapes_rec(layer)).merged()
@@ -156,5 +177,8 @@ def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, botto
         x += load_block(name).DEPTH
     for net, a in (("VDD", 90), ("VSS", 36)):
         straps.append(Strap(net, width - a, M3_STRAP, lowest, highest, highest))
-    return Floorplan(rows, cols, width, height, (dx, dy), corner, right, below, drivers, tuple(cell_rows),
+    plan = Floorplan(rows, cols, width, height, (dx, dy), corner, right, below, drivers, tuple(cell_rows),
                      tuple(straps))
+    if seat is Seat.CROSSED:
+        plan = replace(plan, crossings=tuple(plan.crossing(s, i) for i in range(cols // MUX) for s in CROSSING))
+    return plan

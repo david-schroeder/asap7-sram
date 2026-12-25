@@ -29,12 +29,14 @@ Why a delay chain and not a replica bitline: at 16 rows most of the time up to S
 the chain follows. A replica needs its own column in the array. With the wires of the first macro the sense lines
 are 129 to 161 mV apart at SAE over TT, SS and FF at 0.7 V, and 107 mV both at SS with the pessimistic wires of pex
 and at SS and 0.63 V. The assumed offset of the amplifier is 30 mV. More rows change that: the default Timing fits
-16 rows only, and leaves about 65 mV with 64 rows.
+16 rows only. That of `timing` for 64 rows leaves at least 67 mV with 72 columns, and 75 mV with up to 60.
 
 clk runs to every register without a buffer. One in front of the data registers would make wd_in need more hold
 than the 50 ps that FakeRAM asks.
 
-The transistors come from the PDK's netlist of the RVT library and are read when needed.
+The transistors come from the PDK's netlists of the RVT library and are read when needed. With lvt=True the cells that
+drive the nets in CRITICAL come from the LVT library. They have the same layout but for the threshold marker, and the
+design rules let both stand side by side. In an array of 64 x 60 that saves 25 to 33 ps from clk to rd_out.
 """
 import re
 from collections import Counter
@@ -46,23 +48,26 @@ from .circuits import MUX, Circuit
 from .macro import predecode
 from .verify import lvs
 
-_SUFFIX = "_ASAP7_75t_R"
+SUFFIX = {"rvt": "_ASAP7_75t_R", "lvt": "_ASAP7_75t_L"}  # of the cells in each library
+# Nets that lie between clk and the wordline or between SAE and rd_out. A faster cell there makes a read faster,
+# while one in the delay chain would only shorten the time that the bitlines get.
+CRITICAL = {"set_n", "act", "actn", "wlen", "XA", "busy", "PCHB", "saen", "SAE", "q", "qn", "rd"}
 _SUPPLIES = ("VDD", "VSS")
 OUTPUTS = ("Y", "Q", "QN", "H")  # pins of the cells
 
 
 @cache
-def library() -> dict[str, Circuit]:
-    """The RVT standard cells as transistor netlists, by name without the library's suffix."""
-    cells = lvs.read_cdl(config.STDCELL / "CDL" / "LVS" / "asap7sc7p5t_28_R.cdl")
-    return {name.removesuffix(_SUFFIX): Circuit(name, tuple(pins), tuple(devices))
+def library(vt: str = "rvt") -> dict[str, Circuit]:
+    """The standard cells as transistor netlists, by name without the library's suffix."""
+    cells = lvs.read_cdl(config.STDCELL / "CDL" / "LVS" / f"asap7sc7p5t_28_{SUFFIX[vt][-1]}.cdl")
+    return {name.removesuffix(SUFFIX[vt]): Circuit(name, tuple(pins), tuple(devices))
             for name, (devices, pins) in cells.items()}
 
 
 @cache
-def _xact() -> dict[str, tuple[list[str], list[str]]]:
-    """(pins, lines) of every subcircuit in the PDK's extraction of the RVT library with Calibre xACT 3D."""
-    file = config.STDCELL / "CDL" / "xAct3D_extracted" / "asap7sc7p5t_28_R.sp"
+def _xact(vt: str) -> dict[str, tuple[list[str], list[str]]]:
+    """(pins, lines) of every subcircuit in the PDK's extraction of a library with Calibre xACT 3D."""
+    file = config.STDCELL / "CDL" / "xAct3D_extracted" / f"asap7sc7p5t_28_{SUFFIX[vt][-1]}.sp"
     out = {}
     for block in re.sub(r"\n\+", " ", file.read_text()).split("\n.subckt ")[1:]:
         head, *lines = block.split("\n.ends", 1)[0].splitlines()
@@ -72,11 +77,11 @@ def _xact() -> dict[str, tuple[list[str], list[str]]]:
 
 
 @cache
-def extracted_cell(name: str, short: float = float("inf")) -> str:
+def extracted_cell(name: str, vt: str = "rvt", short: float = float("inf")) -> str:
     """A cell of `library` as ngspice subcircuit with all of its capacitance from the PDK's extraction. That
     doubles the delay of an AND2x2. Resistors up to `short` ohm are left out; all of them together are worth
     1 % of the delay of an AND2x2 and 5 % of that of an INVx5."""
-    pins, lines = _xact()[name + _SUFFIX]
+    pins, lines = _xact(vt)[name + SUFFIX[vt]]
     devices, resistors, caps = [], [], []
     for line in lines:
         kind, *words = line.split()
@@ -85,7 +90,7 @@ def extracted_cell(name: str, short: float = float("inf")) -> str:
         elif kind.startswith("cc_"):
             caps.append((*words[:2], float(words[2][:-1])))
         else:  # the wires of one net
-            formal, inner = _xact()[words.pop()]
+            formal, inner = _xact(vt)[words.pop()]
             nets = dict(zip(formal, words, strict=True))
             for part in inner:
                 r, a, b, value = part.split()[:4]
@@ -109,7 +114,7 @@ def extracted_cell(name: str, short: float = float("inf")) -> str:
     for (d, g, s), model, nfin in devices:
         d, s = sorted((node(d), node(s)))
         fingers[d, node(g), s, model] += nfin
-    out = [f".subckt {name}{_SUFFIX} {' '.join(library()[name].pins)}"]
+    out = [f".subckt {name}{SUFFIX[vt]} {' '.join(library()[name].pins)}"]
     out += [f"N{i} {d} {g} {s} {'VSS' if model[0] == 'n' else 'VDD'} 0 {model} l=20n nfin={nfin}"
             for i, ((d, g, s, model), nfin) in enumerate(fingers.items())]
     out += [f"R{i} {node(a)} {node(b)} {max(ohm, 0.01):.4g}" for i, (a, b, ohm) in enumerate(resistors)
@@ -120,9 +125,9 @@ def extracted_cell(name: str, short: float = float("inf")) -> str:
 
 @cache
 def widths() -> dict[str, float]:
-    """Width of every RVT cell in nm. All are 270 nm tall."""
+    """Width of every cell in nm. All are 270 nm tall."""
     text = (config.STDCELL / "LEF" / "asap7sc7p5t_28_R_1x_220121a.lef").read_text()
-    found = re.findall(rf"^MACRO (\S+){_SUFFIX}\n.*?^\s*SIZE ([\d.]+) BY", text, re.M | re.S)
+    found = re.findall(rf"^MACRO (\S+){SUFFIX['rvt']}\n.*?^\s*SIZE ([\d.]+) BY", text, re.M | re.S)
     return {name: round(1000 * float(w)) for name, w in found}
 
 
@@ -132,6 +137,7 @@ class Gate:
     cell: str
     nets: dict[str, str]  # by pin, without the supplies
     part: str  # which cells belong next to each other in the layout
+    vt: str = "rvt"
 
 
 @dataclass
@@ -170,8 +176,16 @@ class Netlist:
         for g in self.gates:
             names = {**g.nets, **{s: s for s in _SUPPLIES}}
             out += [replace(m, **{t: names.get(n, f"{g.name}_{n}") for t, n in (("d", m.d), ("g", m.g), ("s", m.s))})
-                    for m in library()[g.cell].devices]
+                    for m in library(g.vt)[g.cell].devices]
         return out
+
+    def with_lvt(self) -> "Netlist":
+        """The same with LVT cells on the critical path."""
+        def critical(g: Gate) -> bool:
+            net = next(n for p, n in g.nets.items() if p in OUTPUTS)
+            return net in CRITICAL or net.rstrip("0123456789") in CRITICAL
+
+        return replace(self, gates=[replace(g, vt="lvt") if critical(g) else g for g in self.gates])
 
     def spice(self, wires: dict[str, tuple[float, float]] | None = None) -> str:
         """ngspice subcircuit. It needs those from `spice_cells`. `wires` gives (ohm, fF) of internal nets: `net_out`
@@ -181,7 +195,7 @@ class Netlist:
         for g in self.gates:
             nets = {**{p: f"{n}_out" if n in wires and p in OUTPUTS else n for p, n in g.nets.items()},
                     **{s: s for s in _SUPPLIES}}
-            lines.append(f"x{g.name} {' '.join(nets[p] for p in library()[g.cell].pins)} {g.cell}{_SUFFIX}")
+            lines.append(f"x{g.name} {' '.join(nets[p] for p in library()[g.cell].pins)} {g.cell}{SUFFIX[g.vt]}")
         for n, (ohm, fF) in wires.items():
             lines += [f"r{n} {n}_out {n} {ohm:.4g}", f"c{n}_out {n}_out 0 {fF / 2:.4g}f", f"c{n} {n} 0 {fF / 2:.4g}f"]
         return "\n".join([*lines, f".ends {self.name}"])
@@ -189,8 +203,8 @@ class Netlist:
 
 def spice_cells(*netlists: Netlist, extracted: bool = True) -> str:
     """Subcircuits of all cells in the netlists, as transistors with or without the capacitance around them."""
-    return "\n".join(extracted_cell(c) if extracted else library()[c].spice()
-                     for c in sorted({c for n in netlists for c in n.cells()}))
+    return "\n".join(extracted_cell(c, vt) if extracted else library(vt)[c].spice()
+                     for c, vt in sorted({(g.cell, g.vt) for n in netlists for g in n.gates}))
 
 
 def state_net(cell: str, extracted: bool = True) -> str:
@@ -209,6 +223,14 @@ class Timing:
     hold: tuple[str, ...] = ("HB2xp67",)  # end of WLEN to HOLD: the wordline has to be off first
 
 
+def timing(rows: int) -> Timing:
+    """What an array needs: the default up to 16 rows, or a slower one that is made for 64 rows and up to 72 columns."""
+    if rows <= 16:
+        return Timing()
+    return Timing(sense=("AND2x2",) * 3 + ("AND3x2",), amplify=("AND2x2", "AND3x2"), write=("AND2x2",) * 3,
+                  hold=("HB3xp67",))
+
+
 def _decode(n: Netlist, name: str, address: list[tuple[str, str]], cells: dict[int, str], *enable: str) -> list[str]:
     """One line per value of the address, given as (true, complement) from the lowest bit up."""
     return [n.add(cells[len(address)], f"{name}{v}",
@@ -216,8 +238,8 @@ def _decode(n: Netlist, name: str, address: list[tuple[str, str]], cells: dict[i
             for v in range(1 << len(address))]
 
 
-def control(rows: int, timing: Timing = Timing()) -> Netlist:
-    """Everything that exists once per macro, up to the lines that run into the array's blocks. Sized for
+def control(rows: int, timing: Timing = Timing(), lvt: bool = False) -> Netlist:
+    """Everything that exists once per array, up to the lines that run into the array's blocks. Sized for
     16 rows and 32 columns."""
     lines = predecode(rows)
     row_bits = [n.bit_length() - 1 for n in lines]
@@ -230,8 +252,10 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
 
     n.part = "registers"
     address = []
+    # With more address bits one gate and its wires would close the latches too late for a hold time of 50 ps at SS
+    closed = ["closed"] if count <= 6 else ["closed0", "closed1"]
     for i in range(count):
-        n.add("DLLx1", f"a{i}", CLK="closed", D=f"addr{i}")
+        n.add("DLLx1", f"a{i}", CLK=closed[i * len(closed) // count], D=f"addr{i}")
         address.append((f"a{i}", n.add("INVx2", f"an{i}", f"a{i}")))
     n.add("DLLx3", "en", CLK="clk", D="ce")
     n.add("DFFHQNx1", "wen", "clk", "we")
@@ -245,7 +269,8 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     n.add("BUFx8", "wlen", "act")
     n.add("NAND2xp5", "ended", "donen", "again")
     n.add("NAND2xp5", "again", "ended", "clk")
-    n.add("OR2x2", "closed", "act", "clk")  # the address latches
+    for net in closed:  # the address latches
+        n.add("OR2x2", net, "act", "clk")
 
     def chain(name: str, start: str, cells: tuple[str, ...]) -> str:
         for i, cell in enumerate(cells):
@@ -282,10 +307,10 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
         n.add("INVx5", yb[i], f"yp{i}")
         n.add("NAND2x1", f"wp{i}", dec, "wgate")
         n.add("INVx8", wy[i], f"wp{i}")
-    return n
+    return n.with_lvt() if lvt else n
 
 
-def bit_slice() -> Netlist:
+def bit_slice(lvt: bool = False) -> Netlist:
     """Everything that exists once per bit: the data register, and the latch that keeps what the sense
     amplifier has found while the sense lines are precharged."""
     n = Netlist("bit_slice", ("clk", "wd", "D", "RDL", "RDLB", "rd"))
@@ -294,4 +319,4 @@ def bit_slice() -> Netlist:
     n.add("NAND2xp5", "q", "RDLB", "qn")
     n.add("NAND2xp5", "qn", "RDL", "q")
     n.add("INVx3", "rd", "qn")
-    return n
+    return n.with_lvt() if lvt else n

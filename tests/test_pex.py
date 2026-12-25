@@ -14,7 +14,7 @@ from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
 from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
 from asap7_sram.pex.values import measure, values
-from asap7_sram.pex.wires import LENGTHS
+from asap7_sram.pex.wires import LENGTHS, LENGTHS_64
 from asap7_sram.pex.wires import measure as measure_wires
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
@@ -309,12 +309,14 @@ def test_every_wire_of_the_control_logic_has_a_length():
     assert nets(control.control(16), control.bit_slice()) == LENGTHS.keys()
     longer = control.Timing(sense=("AND2x2",) * 4)
     assert nets(control.control(16, longer), control.bit_slice()) - LENGTHS.keys() == {"s3"}
+    assert nets(control.control(64, control.timing(64)), control.bit_slice()) == LENGTHS_64.keys()
 
 
 @needs_pdk
 @pytest.mark.skipif(shutil.which("openroad") is None, reason="openroad not found")
-def test_the_wire_lengths_are_up_to_date():
+@pytest.mark.parametrize("size,lengths", [((16, 32), LENGTHS), ((64, 72, True), LENGTHS_64)])
+def test_the_wire_lengths_are_up_to_date(size, lengths):
     """Another version of OpenROAD places the cells differently, so only the sum has to be close."""
-    now = measure_wires()
-    assert now.keys() == LENGTHS.keys()
-    assert sum(now.values()) == pytest.approx(sum(LENGTHS.values()), rel=0.15)
+    now = measure_wires(*size)
+    assert now.keys() == lengths.keys()
+    assert sum(now.values()) == pytest.approx(sum(lengths.values()), rel=0.15)

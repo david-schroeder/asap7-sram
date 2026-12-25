@@ -11,6 +11,7 @@ from test_pdk_baseline import SDT_PAST_ACTIVE
 from asap7_sram import control
 from asap7_sram.control import Timing
 from asap7_sram.macro import predecode
+from asap7_sram.pex.wires import LENGTHS_64
 from asap7_sram.sim import access, models
 from asap7_sram.sim.access import Op
 
@@ -117,6 +118,22 @@ def test_every_net_has_one_driver(rows):
 
 
 @needs_pdk
+@pytest.mark.parametrize("part,wanted", [
+    ("control", {"set_n", "act", "actn", "wlen", "busy", "PCHB", "saen", "SAE", "XA0", "XA1", "XA2", "XA3"}),
+    ("bit_slice", {"q", "qn", "rd"})])
+def test_lvt_cells_are_on_the_critical_path_only(part, wanted):
+    """Whatever clk goes through on its way to the wordline, and the way from SAE to the output, but no gate of the
+    delay chain. The transistors stay the same but for their threshold."""
+    rvt, n = (control.bit_slice(lvt) if part == "bit_slice" else control.control(16, lvt=lvt)
+              for lvt in (False, True))
+    assert {next(net for p, net in g.nets.items() if p in control.OUTPUTS)
+            for g in n.gates if g.vt == "lvt"} == wanted
+    assert {m.model.split("_")[1] for m in rvt.devices()} == {"rvt"}
+    assert {m.model.split("_")[1] for m in n.devices()} == {"rvt", "lvt"}
+    assert [replace(m, model=m.model.replace("lvt", "rvt")) for m in n.devices()] == rvt.devices()
+
+
+@needs_pdk
 def test_extracted_cells_have_the_transistors_of_the_schematic():
     def fins(text):
         found = Counter()
@@ -132,7 +149,8 @@ def test_extracted_cells_have_the_transistors_of_the_schematic():
 @needs_pdk
 @pytest.mark.parametrize("rows", ROWS)
 def test_no_cell_breaks_a_design_rule(rows):
-    assert not SDT_PAST_ACTIVE & (set(control.control(rows).cells()) | set(control.bit_slice().cells()))
+    n = control.control(rows, control.timing(rows))
+    assert not SDT_PAST_ACTIVE & (set(n.cells()) | set(control.bit_slice().cells()))
 
 
 @needs_pdk
@@ -202,6 +220,29 @@ def variants():
         "long clock pulse": short(600, high=0.85),
         "long clock pulse without again": short(600, high=0.85, logic=without_again()),
     })
+
+
+def with_one_closer() -> control.Netlist:
+    """The control logic of 64 rows with a single gate that closes all address latches."""
+    n = control.control(64, control.timing(64))
+    n.gates = [replace(g, nets={p: "closed0" if net == "closed1" else net for p, net in g.nets.items()})
+               for g in n.gates if g.nets.get("Y") != "closed1"]
+    return n
+
+
+@pytest.fixture(scope="module")
+def large():
+    """64 rows x 72 columns, with the wires that such an array has."""
+    far, near, one, other = 3, 255, 1, 1 << 17
+    ops, memory = [Op(far, one, we=True), Op(far), Op(near)], {far: other, near: one}
+
+    def job(corner, cycle, lvt=False, logic=None, wires=LENGTHS_64):
+        logic = logic or control.control(64, control.timing(64), lvt)
+        return lambda: access.simulate(ops, corner, cycle, 64, 72, memory=memory, logic=logic, wires=wires, lvt=lvt)
+
+    long = {**LENGTHS_64, "closed0": 12.2}  # as long as it was
+    return run({"SS": job("SS", 900), "FF": job("FF", 600), "FF, LVT": job("FF", 600, True),
+                "one closer": job("SS", 900, logic=with_one_closer(), wires=long)})
 
 
 @pytest.fixture(scope="module")
@@ -302,6 +343,23 @@ def test_late_inputs_fail(variants):
 def test_the_timing_does_not_fit_64_rows(variants):
     """It reads right, but with less than the 100 mV that everything else has."""
     assert not comfortable(variants["64 rows"])
+
+
+@needs_sim
+@needs_pdk
+def test_64_rows_need_their_own_timing(large):
+    """The smallest split of the bitlines is at SS or FF, the smallest margins between the lines are at FF."""
+    for case in ("SS", "FF", "FF, LVT"):
+        r = large[case]
+        assert r.ok and min(c.split for c in r.cycles if c.split is not None) > 60, (case, r)
+    assert large["FF, LVT"].cycles[1].delay < large["FF"].cycles[1].delay - 10
+
+
+@needs_sim
+@needs_pdk
+def test_one_gate_closes_the_latches_of_64_rows_too_late(large):
+    """The next address, 50 ps after the edge, gets through, and another cell is read and written."""
+    assert not large["one closer"].kept
 
 
 @needs_sim

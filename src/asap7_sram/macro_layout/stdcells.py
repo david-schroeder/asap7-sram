@@ -1,4 +1,5 @@
-"""The PDK's RVT standard cells, as the placer and the router get to see them.
+"""The PDK's standard cells, as the placer and the router get to see them. The LVT cells differ from the RVT cells only
+in a marker over the whole cell, so everything here but `gds` is about RVT.
 
 The router only ever puts vias on the cells' M1, and only where the via and all the M1 it needs around it lie
 on metal that is already there. So it cannot break a rule of M1 or V0, and does not have to know them. To keep
@@ -10,10 +11,10 @@ from functools import cache
 import klayout.db as kdb
 
 from .. import config, tech
+from ..control import SUFFIX
 from ..geom import dbu
 from .floorplan import ROW, Rect
 
-SUFFIX = "_ASAP7_75t_R"
 SUPPLIES = ("VDD", "VSS")
 _PIN_DATATYPE = 251  # of the labels on the cells' pins
 _VIA = 18
@@ -35,9 +36,9 @@ class StdCell:
 
 
 @cache
-def gds() -> kdb.Layout:
+def gds(vt: str = "rvt") -> kdb.Layout:
     layout = kdb.Layout()
-    layout.read(str(config.STDCELL / "GDS" / "asap7sc7p5t_28_R_220121a.gds"))
+    layout.read(str(config.STDCELL / "GDS" / f"asap7sc7p5t_28_{SUFFIX[vt][-1]}_220121a.gds"))
     return layout
 
 
@@ -65,7 +66,7 @@ def landing(metal: kdb.Region) -> kdb.Region:
 @cache
 def cell(name: str) -> StdCell:
     ly = gds()
-    top = ly.cell(name + SUFFIX)
+    top = ly.cell(name + SUFFIX["rvt"])
     if top is None:
         raise ValueError(f"the RVT library has no {name}")
 

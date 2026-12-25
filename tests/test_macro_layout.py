@@ -8,7 +8,7 @@ from conftest import needs_klayout, needs_pdk, without
 
 from asap7_sram import geom, macro_layout, views
 from asap7_sram.cells import BITCELLS
-from asap7_sram.control import Gate, Netlist, Timing
+from asap7_sram.control import SUFFIX, Gate, Netlist, Timing
 from asap7_sram.macro_layout import logic, openroad, stdcells
 from asap7_sram.macro_layout.floorplan import ROW, TAP
 from asap7_sram.verify import drc, lvs
@@ -78,6 +78,27 @@ def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
     files = [geom.write_gds(ly, built.cell, tmp_path / name).read_bytes()
              for name, (ly, built) in {"a.gds": small[:2], "b.gds": build(16, 8)}.items()]
     assert files[0] == files[1]
+
+
+@pytest.mark.parametrize("error,timing", [("DPL-0036", Timing(sense=("AND2x2", "AND3x2"), hold=("HB1xp67",) * 2)),
+                                          ("GPL-0301", Timing(sense=("AND2x2",) * 3 + ("AND3x2",)))])
+def test_nearly_full_rows_get_one_more(error, timing, tmp_path, monkeypatch):
+    """Placement fails with either error when the control logic has just enough room by its width."""
+    monkeypatch.setattr(macro_layout, "FILL", 1.0)
+    monkeypatch.setattr(macro_layout, "ATTEMPTS", ((1.0, 1),))
+    seen, place = [], openroad.place
+
+    def watched(*args):
+        try:
+            return place(*args)
+        except openroad.NoRoom as e:
+            seen.append(str(e))
+            raise
+
+    monkeypatch.setattr(openroad, "place", watched)
+    _, built = build(16, 32, timing, folder=tmp_path)
+    assert len(seen) == 1 and error in seen[0]
+    assert sum(r.x0 == 0 for r in built.plan.cell_rows) == 4
 
 
 @needs_klayout
@@ -152,7 +173,7 @@ def test_missing_taps_are_found(small, which, tmp_path):
 @pytest.mark.parametrize("name,inputs", logic.REVERSED_INPUTS.items())
 def test_reversed_inputs_are_those_of_the_layout(name, inputs):
     """These cells are only used from 32 rows on, which takes too long to route for a test."""
-    got = lvs.extract(stdcells.gds(), stdcells.gds().cell(name + stdcells.SUFFIX), ("VDD", "VSS"))
+    got = lvs.extract(stdcells.gds(), stdcells.gds().cell(name + SUFFIX["rvt"]), ("VDD", "VSS"))
     pins = (*inputs, "Y")
     part = logic.Part("", Netlist("one", pins, [Gate("g", name, {p: p for p in pins}, "")]), {})
     for devices, matches in ((part.netlist.devices(), False), (part.devices(), True)):

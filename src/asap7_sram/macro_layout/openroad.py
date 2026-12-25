@@ -114,8 +114,12 @@ class Wire:
     length: dict[str, float] = field(default_factory=dict)  # nm of centre line on each metal
 
 
-class RoutingFailed(RuntimeError):
-    pass
+class NoRoom(RuntimeError):
+    """The cells or their wires do not fit. Another placement or one more cell row may help."""
+
+
+# What OpenROAD says then: the cells need more than all rows, a cell finds no place, a wire finds no way
+_NO_ROOM = tuple(f"[ERROR {code}]" for code in ("GPL-0301", "DPL-0036", "DRT-0255"))
 
 
 def available() -> bool:
@@ -135,15 +139,15 @@ def _run(folder: Path, name: str, script: str) -> None:
         code = subprocess.run([tool, "-exit", "-no_splash", "-no_init", "-threads", str(THREADS), f"{name}.tcl"],
                               cwd=folder, stdout=out, stderr=subprocess.STDOUT).returncode
     text = log.read_text()
-    if "[ERROR DRT-0255]" in text:
-        raise RoutingFailed(f"no way is left for a wire, see {log}")
+    if errors := [line for line in text.splitlines() if line.startswith(_NO_ROOM)]:
+        raise NoRoom(f"{errors[0]}, see {log}")
     if code or "[ERROR" in text:
         raise RuntimeError(f"OpenROAD failed, see {log}:\n{text[-2000:]}")
 
 
 def place(folder: Path, plan: Floorplan, cells: dict[str, str], nets: dict[str, Net], fixed: dict[str, Site],
-          rows: Iterable[int], density: float, seed: int) -> dict[str, Site]:
-    """Sites for all cells that are not in `fixed`, in the given cell rows."""
+          rows: dict[int, float], density: float, seed: int) -> dict[str, Site]:
+    """Sites for all cells that are not in `fixed`, in the given cell rows from the given x on."""
     _write_lef(folder, cells)
     _write_def(folder / "place.def", plan, cells, nets, fixed, rows=rows)
     _run(folder, "place", f"""read_lef tech.lef
@@ -180,7 +184,7 @@ detailed_route -droute_end_iter {iterations} -output_drc drc.rpt
 write_def routed.def
 """)
     if bad := re.findall(r"violation type: (.*)", (folder / "drc.rpt").read_text()):
-        raise RoutingFailed(f"{len(bad)} places are left where wires are too close, see {folder / 'drc.rpt'}")
+        raise NoRoom(f"{len(bad)} places are left where wires are too close, see {folder / 'drc.rpt'}")
     return _read_routes((folder / "routed.def").read_text())
 
 
@@ -237,6 +241,7 @@ def _blockages(plan: Floorplan, nets: dict[str, Net]) -> list[str]:
             between -= kdb.Region(kdb.Box(*map(_units, net.pin[1]))).sized(1)
     out = [f"- LAYER M1 RECT ( {b.left} {b.bottom} ) ( {b.right} {b.top} ) ;"
            for b in (p.bbox() for p in between.decompose_trapezoids_to_region().each())]
+    out += [f"- LAYER M4 RECT {_point(x0, y0)} {_point(x1, y1)} ;" for x0, y0, x1, y1 in plan.crossings]
     for x0, y0, x1, y1 in plan.blocks():
         for metal, dx, dy in (("M1", 0, 0), ("M2", 13, 0), ("M3", 0, 13), ("M4", 0, 0)):
             out.append(f"- LAYER {metal} RECT {_point(x0, max(0, y0 - dy))} {_point(x1 + dx, y1)} ;")
@@ -244,12 +249,11 @@ def _blockages(plan: Floorplan, nets: dict[str, Net]) -> list[str]:
 
 
 def _write_def(path: Path, plan: Floorplan, cells: dict[str, str], nets: dict[str, Net], sites: dict[str, Site],
-               supplies: Iterable[tuple[str, str, Rect]] = (), rows: Iterable[int] | None = None) -> None:
+               supplies: Iterable[tuple[str, str, Rect]] = (), rows: dict[int, float] | None = None) -> None:
     lines = [f"{_HEADER}DESIGN macro ;", f"UNITS DISTANCE MICRONS {1000 * _UNITS} ;",
              f"DIEAREA {_point(0, 0)} {_point(plan.width, plan.height)} ;"]
-    for k in range(len(plan.cell_rows)) if rows is None else rows:
+    for k, x0 in ({k: r.x0 + TAP for k, r in enumerate(plan.cell_rows)} if rows is None else rows).items():
         row = plan.cell_rows[k]
-        x0 = row.x0 + TAP
         lines.append(f"ROW row{k} cell {_point(x0, row.y).strip('( )')} {'FS' if row.flipped else 'N'} "
                      f"DO {round((row.x1 - x0) / CPP)} BY 1 STEP {_units(CPP)} 0 ;")
     lines += _tracks(plan)
@@ -299,7 +303,7 @@ def _read_routes(text: str) -> dict[str, Wire]:
     for net, body in re.findall(r"^\s*- (\S+)(.*?);\s*$", section, re.M | re.S):
         wire = out[net] = Wire()
         if "+ ROUTED" not in body:
-            raise RoutingFailed(f"{net} has no wires")
+            raise NoRoom(f"{net} has no wires")
         for part in re.split(r"\bNEW\b", body.split("+ ROUTED")[1]):
             _read_wire(wire, part.split())
     return out
