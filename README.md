@@ -4,7 +4,7 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
-is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 299 ps from clock to output
+is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 293 ps from clock to output
 at TT and 0.7 V. The timing and power in its views are still made up and marked so. Do not use it in a design.
 
 | | |
@@ -12,11 +12,12 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
+| Write mask | optional, one bit of it per bit of data; makes the circuits 54 nm wider |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm |
-| Clock to output | 299 ps at TT, 353 ps at SS, 257 ps at FF, 0.7 V |
-| Shortest cycle | 395 ps at TT, 470 ps at SS, 345 ps at FF, 0.7 V |
-| DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 |
-| LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 |
+| Clock to output | 293 ps at TT, 348 ps at SS, 252 ps at FF, 0.7 V |
+| Shortest cycle | 395 ps at TT, 470 ps at SS, 340 ps at FF, 0.7 V |
+| DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
+| LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
 
 ## Setup
@@ -35,7 +36,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
 asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
 asram block precharge --units 8   # the same for a block next to the array
-asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 64 rows
+asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro      # the finished 64 × 8 macro with its views, run DRC and LVS (needs OpenROAD)
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
@@ -56,8 +57,8 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 5. ~~First macro: 64 × 8, 4:1 column mux~~
 6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, real timing
    and power numbers are missing)
-7. Larger and faster macros: words split over several arrays, 128 rows, write masks, other column muxes, and one
-   read plus one write per cycle
+7. Larger and faster macros: words split over several arrays, control logic for 128 rows and for write masks (the
+   arrays and their circuits exist), other column muxes, and one read plus one write per cycle
 
 ## Limits of the checks
 
@@ -74,7 +75,6 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
   lengths in the 64 × 8 macro with the values of an average wire.
-- At FF and 0.77 V the first macro opens its wordline 1 ps before the precharge is off. The data was still right.
 - The sense amplifier's 30 mV offset in the simulations is an assumption.
 
 ## Licence

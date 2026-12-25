@@ -19,14 +19,17 @@ What is not
   * Devices are nominal, because the PDK has no mismatch models. Only the sense amplifier gets a threshold
     difference, OFFSET, which is an assumption. Without it the amplifier is perfectly symmetric, decides
     correctly from microvolts, and a read passes even if SAE comes before the wordline.
-  * Control signals are ideal ramps. Nothing here generates or distributes them.
+  * Control signals are ideal ramps that reach everything at once. line_delay has what the slowest lines add.
 
 Times are in ps and count from the middle of the edge on the wordline driver's input.
 """
 from dataclasses import dataclass, replace
 
-from ..circuits import (MUX, PRECHARGE, READ_MUX, SENSE_AMP, WL_DRIVER, WRITE_DRIVER, WRITE_MUX, Circuit,
-                        bitcell)
+from .. import control
+from ..cells.wl_driver import LongWlDriver, driver
+from ..circuits import (MASKED_WRITE_DRIVER, MUX, PRECHARGE, READ_MUX, SENSE_AMP, WL_DRIVER, WRITE_DRIVER,
+                        WRITE_MUX, Circuit, bitcell)
+from ..macro import predecode
 from ..pex.values import values
 from . import ngspice
 
@@ -56,6 +59,7 @@ class Write:
     wl_delay: float | None
     flip_time: float | None  # ps until the cell's two sides cross
     written: bool  # the cell holds the new value at full swing after the wordline has closed
+    kept: bool  # it holds the old one, as it should with the write mask low
     neighbours_kept: bool
 
     @property
@@ -102,7 +106,9 @@ def block_spice(level: str = "nominal") -> str:
         *(c.spice() for c in (PRECHARGE, READ_MUX, WRITE_MUX)),
         _with_caps(WL_DRIVER, {("WLB", "WL"): v["wlb_wl"], ("WLB", "XA"): v["wlb_in"], ("WLB", "XB"): v["wlb_in"],
                                ("WLB", "VSS"): v["wlb"]}),
-        _with_caps(WRITE_DRIVER, {("DN", "D"): v["dn_d"], ("DN", "WDL"): v["dn_wdl"], ("DN", "VSS"): v["dn"]})])
+        *(_with_caps(circuit, {("DN", "D"): v[f"{kind}dn_d"], ("DN", "WDL"): v[f"{kind}dn_wdl"],
+                               ("DN", "VSS"): v[f"{kind}dn"]})
+          for circuit, kind in ((WRITE_DRIVER, ""), (MASKED_WRITE_DRIVER, "masked_")))])
 
 
 def _source(name: str, vdd: float, first: int, *edges: float) -> str:
@@ -135,7 +141,8 @@ def sense_lines(name: str, mux: tuple[str, str], amp: tuple[str, str], level: st
     return s + "".join(f"c{name}x{i} {a} {b} {v['rdl_rdlb'] / 2}f\n" for i, (a, b) in enumerate((mux, amp)))
 
 
-def _circuit(rows: int, cols: int, fins, stored: int, vdd: float, offset: float, bit: int, level: str) -> str:
+def _circuit(rows: int, cols: int, fins, stored: int, vdd: float, offset: float, bit: int, level: str,
+             masked: bool) -> str:
     """Everything but the control signals. The addressed column is the last one."""
     if rows < 2 or cols < MUX or cols % MUX:
         raise ValueError(f"need at least 2 rows, and columns in multiples of {MUX}")
@@ -180,9 +187,11 @@ def _circuit(rows: int, cols: int, fins, stored: int, vdd: float, offset: float,
         s += f"xwm{c} bl{c} blb{c} {'wy' if selected else 'vss'} {wdl} vdd vss write_mux\n"
         s += f".ic v(bl{c})={vdd} v(blb{c})={vdd}\n"
     s += sense_lines("rdl", ("rdlm", "rdlbm"), ("rdl", "rdlb"), level)
+    kind = "masked_" if masked else ""
     for net in ("wdl", "wdlb"):  # wdl_ohm goes to the mux with its contact
-        s += pi(net, net, f"{net}m", v["wdl_ohm"], v["wdl"])
-    s += "xsense rdl rdlb sae spcb vdd vss sense_amp\nxwrite d wdl wdlb vdd vss write_driver\n"
+        s += pi(net, net, f"{net}m", v[f"{kind}wdl_ohm"], v[f"{kind}wdl"])
+    s += "xsense rdl rdlb sae spcb vdd vss sense_amp\n"
+    s += f"xwrite d {'wm ' if masked else ''}wdl wdlb vdd vss {kind}write_driver\n"
     return s
 
 
@@ -210,7 +219,7 @@ class _Waves:
 def _simulate(rows, cols, corner, fins, stored, vdd, offset, bit, level, controls, stop) -> _Waves:
     nodes = [f"w{cols}", f"bl{cols - 1}", f"blb{cols - 1}", "rdl", "rdlb"]
     nodes += [f"{q}{c}" for c in range(cols) for q in ("q", "qb")]
-    circuit = _circuit(rows, cols, fins, stored, vdd, offset, bit, level)
+    circuit = _circuit(rows, cols, fins, stored, vdd, offset, bit, level, "wm" in controls)
     for name, (first, edges) in controls.items():
         circuit += _source(name, vdd, first, *(START + t for t in edges))
     res = ngspice.run(circuit, {"tran": (f"tran 0.5p {START + stop}p", [f"v({n})" for n in nodes])},
@@ -264,17 +273,66 @@ def sense_delay(rows: int, cols: int, corner: str = "TT", split: float = 100.0, 
 
 
 def write(rows: int, cols: int, corner: str = "TT", bit: int = 0, vdd: float = 0.7, fins=(1, 1, 1),
-          wl_width: float = 200.0, select: bool = True, level: str = "nominal") -> Write:
-    """Write `bit` into a cell that stores the opposite. With select=False the write mux stays off."""
+          wl_width: float = 200.0, select: bool = True, mask: int | None = None, level: str = "nominal") -> Write:
+    """Write `bit` into a cell that stores the opposite. With select=False the write mux stays off. `mask` is the
+    level of WM, and takes the write driver that has this input."""
     stop = wl_width + SETTLE
     controls = {"xa": (0, (0, wl_width)), "pchb": (0, (0, wl_width + 30)), "spcb": (0, ()), "yb": (1, ()),
                 "sae": (0, ()), "wy": (0, (0, wl_width) if select else ()), "d": (bit, ())}
+    if mask is not None:
+        controls["wm"] = (mask, ())
     w = _simulate(rows, cols, corner, fins, 1 - bit, vdd, 0.0, bit, level, controls, stop)
     last = cols - 1
     return Write(
         wl_delay=w.wl_delay(f"w{cols}"),
         flip_time=w.first(lambda i: (w.v[f"q{last}"][i] > w.v[f"qb{last}"][i]) == bool(bit)),
-        written=w.holds(last, bit, stop), neighbours_kept=_neighbours_kept(w, cols, stop))
+        written=w.holds(last, bit, stop), kept=w.holds(last, 1 - bit, stop),
+        neighbours_kept=_neighbours_kept(w, cols, stop))
+
+
+@dataclass(frozen=True)
+class Line:
+    """ps after the middle of the edge on the input of the line's driver, at half the supply."""
+    driver: float  # the driver's output
+    far: float  # the gate farthest from it
+    off: float  # the same gate at 0.2 V from its supply, which is when a PMOS counts as off
+
+
+def line_delay(line: str, rows: int, cols: int, cell: str, corner: str = "TT", vdd: float = 0.7,
+               level: str = "nominal") -> Line:
+    """Rising edge on one of the lines that the time from clock to data depends on: PCHB along the columns, or XA
+    along the rows. `cell` is the standard cell that drives it, with its other inputs high."""
+    v, far = values(level), (cols // MUX if line == "PCHB" else rows) - 1
+    s = "\n".join([block_spice(level), control.extracted_cell(cell)])
+    s += f"\nvdd vdd 0 {vdd}\nvss vss 0 0\n.option klu\n"
+    pins = {"VDD": "vdd", "VSS": "vss", "A": "in", "Y": "out"}
+    s += f"xline {' '.join(pins.get(p, 'vdd') for p in control.library()[cell].pins)} {cell}_ASAP7_75t_R\n"
+    if line == "PCHB":
+        lead, ohm, fF = v["pchb_lead_ohm"], v["pchb_ohm"], v["pchb"]
+        s += f"cend out 0 {v['pchb_end']}f\n"
+        s += "".join(f"xp{i}_{c} vdd vdd n{i} vdd vss precharge\n" for i in range(far + 1) for c in range(MUX))
+    else:
+        fast, every = driver(rows) is LongWlDriver, predecode(rows)[0]
+        lead, ohm, fF = 0.01, *((v["xa_m4_ohm"], v["xa_m4"]) if fast else (v["bl_ohm"], v["xa"]))
+        if not fast:
+            s += f"cend out 0 {v['xa_end']}f\n"
+        for i in range(far, -1, -every):  # the other input low, as in all drivers but one
+            s += f"xd{i} n{i} vss wl{i} vdd vss wl_driver\n"
+            s += "" if fast else f"cd{i} n{i} 0 {v['xa_load']}f\n"
+    s += pi("lead", "out", "in_0", lead, 0)
+    for i in range(far + 1):
+        s += pi(f"line{i}", f"n{i - 1}" if i else "in_0", f"n{i}", ohm, fF)
+    s += _source("in", vdd, 0, START)
+    res = ngspice.run(s, {"tran": ("tran 0.2p 400p", ["v(out)", f"v(n{far})"])}, corner, timeout=300)["tran"]
+    w = _Waves(res, ["out", "far"], vdd, START)
+
+    def reaches(node, volts):
+        t = w.first(lambda i: w.v[node][i] > volts, -START)
+        if t is None:
+            raise RuntimeError(f"{line} does not rise within the simulated time")
+        return t
+
+    return Line(reaches("out", vdd / 2), reaches("far", vdd / 2), reaches("far", vdd - 0.2))
 
 
 def needed_split(corner: str = "TT", offset: float = OFFSET, vdd: float = 0.7, within: float = 100.0,

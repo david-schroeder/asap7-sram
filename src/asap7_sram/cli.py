@@ -80,11 +80,11 @@ def cmd_block(args) -> int:
 def cmd_datapath(args) -> int:
     cell = BITCELLS[args.cell]
     ly = geom.new_layout()
-    top = macro.datapath(ly, cell, args.rows, args.cols)
+    top = macro.datapath(ly, cell, args.rows, args.cols, args.masked)
     gds = geom.write_gds(ly, top, config.BUILD / f"{top.name}.gds")
     box = top.dbbox(ly.layer(*tech.LAYERS["boundary"]))
     print(f"{top.name}: {box.width():.3f} x {box.height():.3f} um, {args.rows * args.cols} bits\n  wrote {gds}")
-    return _check(gds, ly, top, *macro.reference(cell, args.rows, args.cols))
+    return _check(gds, ly, top, *macro.reference(cell, args.rows, args.cols, args.masked))
 
 
 def cmd_macro(args) -> int:
@@ -220,6 +220,8 @@ def main(argv=None) -> int:
         if fn in (cmd_path, cmd_datapath, cmd_macro):
             p.add_argument("--rows", type=int, default=16)
             p.add_argument("--cols", type=int, default=32)
+        if fn is cmd_datapath:
+            p.add_argument("--masked", action="store_true", help="with a write mask, one bit of it per bit of data")
         if fn is cmd_path:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):

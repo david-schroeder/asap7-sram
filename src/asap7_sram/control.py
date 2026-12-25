@@ -21,13 +21,13 @@ The clock period has to be long enough for the precharge between two accesses. I
 is still there at the next edge, and that access is skipped.
 
 What limits the time from clock to data: the wordline must not open before the precharge is off in the last
-column, which is late because PCHB runs over all columns on 18 nm wide M1. A parallel M3 line would let the
-wordline open about 20 ps earlier. The split on the sense lines is that at the end of the read mux; the time from
-there to SAE adds nothing to it.
+column. The delays here come from the time before PCHB had its wide M3 line. Now 24 to 56 ps are left between the
+two, so the wordline could open earlier. The split on the sense lines is that at the end of the read mux; the time
+from there to SAE adds nothing to it.
 
 Why a delay chain and not a replica bitline: at 16 rows most of the time up to SAE is spent in gates, which
 the chain follows. A replica needs its own column in the array. With the wires of the first macro the sense lines
-are 133 to 155 mV apart at SAE over TT, SS and FF at 0.7 V, and 109 mV both at SS with the pessimistic wires of pex
+are 129 to 161 mV apart at SAE over TT, SS and FF at 0.7 V, and 107 mV both at SS with the pessimistic wires of pex
 and at SS and 0.63 V. The assumed offset of the amplifier is 30 mV. More rows change that: the default Timing fits
 16 rows only, and leaves about 65 mV with 64 rows.
 
@@ -268,7 +268,7 @@ def control(rows: int, timing: Timing = Timing()) -> Netlist:
     start = chain("wl", "wlen", timing.wordline)
     for line, dec in zip(xa, _decode(n, "dec", low, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})):
         n.add("AND2x2", line, start, dec)
-    _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2"})
+    _decode(n, "XB", high, {1: "BUFx3", 2: "AND2x2", 3: "AND3x2", 4: "AND4x1"})
 
     n.part = "columns"
     n.add("BUFx12f", "PCHB", "busy")
