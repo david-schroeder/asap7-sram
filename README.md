@@ -14,12 +14,12 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
 | Write mask | optional, one bit of it for every bit of data or for a group of bits, as `w_mask_in` like in FakeRAM; makes the circuits 54 nm wider, and with a bit for every bit of data each array of a macro with banks 0.43 µm |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 128 × 72 |
-| Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm. DRC clean, and LVS matches |
-| More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 35.4 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.7 µm. DRC clean, and LVS matches |
+| Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 256 × 122: 43.1 × 35.8 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm. DRC clean, and LVS matches |
+| More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 36.2 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.7 µm. DRC clean, and LVS matches |
 | Clock to output | 250 ps at TT, 299 ps at SS, 214 ps at FF, 0.7 V |
-| The same for 256 words | 333 ps at TT, 395 ps at SS, 287 ps at FF for one array of 64 × 60, without the wires between the arrays; 308, 362 and 268 ps with `--lvt` |
+| The same for 256 words | 335 ps at TT, 396 ps at SS, 289 ps at FF for one array of 64 × 60, without the wires between the arrays; 309, 364 and 269 ps with `--lvt` |
 | The same for 512 words | 418 ps at TT, 494 ps at SS, 363 ps at FF for one array of 128 × 72; 392, 460 and 342 ps with `--lvt` |
-| The same with banks | 356 ps at TT, 423 ps at SS, 307 ps at FF for 512 × 32, 381, 455 and 328 ps for 1024 × 32, and 459, 549 and 396 ps for 2048 × 32, from the pin for clk on |
+| The same with banks | 355 ps at TT, 422 ps at SS, 306 ps at FF for 512 × 32, 377, 450 and 324 ps for 1024 × 32, and 459, 549 and 396 ps for 2048 × 32, from the pin for clk on |
 | Shortest cycle | 320 ps at TT, 380 ps at SS, 270 ps at FF, 0.7 V |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
