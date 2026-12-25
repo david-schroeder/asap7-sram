@@ -16,7 +16,8 @@ Nothing has been measured on silicon, and the PDK is a predictive one that nobod
 | Write mask | optional, one bit of it per bit of data; makes the circuits 54 nm wider |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 64 × 72 |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm. DRC clean, and LVS matches |
-@TIMING@
+| Clock to output | 346 ps at TT, 511 ps at SS, 256 ps at FF, simulated from the layout, see below |
+| Shortest cycle | 487 ps at TT, 728 ps at SS, 360 ps at FF |
 | The same for 256 words | 366 ps at TT, 420 ps at SS, 319 ps at FF for one array of 64 × 60, without the wires between the arrays; 333, 388 and 294 ps with `--lvt` |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
@@ -41,7 +42,7 @@ asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
                                     # OpenROAD); --lvt for a faster one with more leakage
-asram characterize   # simulate the macro's timing and power again, @HOURS@
+asram characterize   # simulate the macro's timing and power again, about two hours, needs 1.5 GB
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram extract datapath   # wire and contact resistance and capacitance of a layout
@@ -62,7 +63,16 @@ numbers for larger ones are made up.
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|
-@TABLE@
+| clk to rd_out | 511 ps | 346 ps | 256 ps | 218 ps |
+| Shortest cycle | 728 ps | 487 ps | 360 ps | 157 ps |
+| clk high or low, at least | 128 ps | 86 ps | 64 ps | not given |
+| Setup / hold of ce_in | 67 / 8 ps | 47 / 11 ps | 37 / 12 ps | 50 / 50 ps |
+| Setup / hold of we_in | 32 / 35 ps | 22 / 27 ps | 18 / 22 ps | 50 / 50 ps |
+| Setup / hold of addr_in | 13 / 56 ps | 7 / 45 ps | 7 / 37 ps | 50 / 50 ps |
+| Setup / hold of wd_in | 33 / 39 ps | 24 / 31 ps | 19 / 26 ps | 50 / 50 ps |
+| Energy of a read / write / idle cycle | 116 / 128 / 14 fJ | 149 / 165 / 18 fJ | 193 / 213 / 23 fJ | 2690 fJ, always |
+| Leakage | 0.41 µW | 0.07 µW | 0.09 µW | 129 µW |
+| Capacitance of clk / other inputs, at most | 7.5 / 1.2 fF | 7.8 / 1.2 fF | 8.4 / 1.2 fF | 25 / 5 fF |
 
 The times contain the margins at the top of `characterized/__init__.py`, which cover the slowest wires that the PDK
 can be read to have. Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs.
@@ -77,7 +87,17 @@ make -C $ORFS/flow DESIGN_CONFIG=$PWD/examples/orfs/config.mk WORK_HOME=$PWD/bui
 ```
 
 `CORNER=TC` or `WC` picks another corner than the platform's default BC, which is FF, and `CLOCK_PERIOD_PS` another
-period. @ORFS@
+period. The flow needs no change. At these periods it ends without timing violations and without errors from the
+router, and the power grid reaches every supply strap of the macros:
+
+| Corner | Clock | Power | Power with FakeRAM | Setup slack | Setup slack with FakeRAM |
+|---|---|---|---|---|---|
+| WC | 800 ps | 0.37 mW | 14.2 mW | 232 ps | 399 ps |
+| TC | 550 ps | 0.66 mW | 20.5 mW | 167 ps | 255 ps |
+| BC | 400 ps | 1.19 mW | 28.2 mW | 116 ps | 127 ps |
+
+The macros take 54 µm² each, against 23 µm² for a FakeRAM macro of 64 × 8. They need a core utilization of about 28 %
+in this design, because the flow found no place for them at 45 %.
 
 ## Roadmap
 

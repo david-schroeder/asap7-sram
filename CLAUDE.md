@@ -9,7 +9,8 @@ SRAM layout generator for ASAP7. Status and roadmap are in README.md.
 - `.venv/bin/asram datapath --rows 16 --cols 32` does the same for an array with all its circuits
 - `.venv/bin/asram macro --words 64 --bits 8` builds a finished macro with its views and runs DRC and LVS (needs
   OpenROAD). 256 x 120 takes about half an hour
-- `.venv/bin/asram characterize` simulates the timing and power in the macro's views, @HOURS@
+- `.venv/bin/asram characterize` simulates the timing and power in the macro's views. It takes about two hours and goes
+  on where it was interrupted
 - The files in `tests/` are independent, so run them in parallel, one `.venv/bin/pytest` each
 
 ## Conventions

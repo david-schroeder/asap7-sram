@@ -31,10 +31,10 @@ JOBS = 6  # simulations at a time, each with up to 90 MB of memory, and 550 MB f
 # Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
 # bits count, and what is searched for errs on the safe side by the step of the search. On top come
 #   * wires. The tables have nominal ones, like the libraries of the standard cells. With the slowest wires of
-#     pex.process an access takes 14 % (SS) to 16 % (FF) longer, and setup and hold grow by up to 9.4 ps.
+#     pex.process an access takes 14 % (SS) to 16 % (FF) longer, and setup and hold grow by up to 6.3 ps.
 #   * the interpolation between CONSTRAINT_SLEWS, up to 1.6 ps.
-# That uses up nearly all of them. Nothing is left for what is not simulated: the drop on the supply wires, and
-# mismatch besides that offset.
+# That uses up nearly all of the first two and leaves 4 ps of the last. There is no margin for what is not simulated:
+# the drop on the supply wires, and mismatch besides that offset.
 DELAY = 1.17  # times the delay and slew of the outputs
 PERIOD = 1.17  # times the shortest cycle and the shortest time that clk is high or low
 CONSTRAINT = 12.0  # ps on every setup and hold time
