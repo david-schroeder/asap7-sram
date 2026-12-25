@@ -15,7 +15,7 @@ class Marker:
     bbox: tuple[float, float, float, float]  # nm
 
 
-def run(gds: Path, timeout: float = 600) -> list[Marker]:
+def run(gds: Path, timeout: float = 3600) -> list[Marker]:  # a macro of 43 x 34 um can take over ten minutes
     gds = gds.resolve()  # klayout takes relative paths from the input file's folder
     report = gds.with_suffix(".lyrdb")
     report.unlink(missing_ok=True)

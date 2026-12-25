@@ -8,7 +8,7 @@ from conftest import needs_klayout, needs_pdk, without
 
 from asap7_sram import geom, macro_layout, views
 from asap7_sram.cells import BITCELLS
-from asap7_sram.control import Gate, Netlist, Timing
+from asap7_sram.control import SUFFIX, Gate, Netlist, Timing
 from asap7_sram.macro_layout import logic, openroad, stdcells
 from asap7_sram.macro_layout.floorplan import ROW, TAP
 from asap7_sram.verify import drc, lvs
@@ -173,7 +173,7 @@ def test_missing_taps_are_found(small, which, tmp_path):
 @pytest.mark.parametrize("name,inputs", logic.REVERSED_INPUTS.items())
 def test_reversed_inputs_are_those_of_the_layout(name, inputs):
     """These cells are only used from 32 rows on, which takes too long to route for a test."""
-    got = lvs.extract(stdcells.gds(), stdcells.gds().cell(name + stdcells.SUFFIX), ("VDD", "VSS"))
+    got = lvs.extract(stdcells.gds(), stdcells.gds().cell(name + SUFFIX["rvt"]), ("VDD", "VSS"))
     pins = (*inputs, "Y")
     part = logic.Part("", Netlist("one", pins, [Gate("g", name, {p: p for p in pins}, "")]), {})
     for devices, matches in ((part.netlist.devices(), False), (part.devices(), True)):
