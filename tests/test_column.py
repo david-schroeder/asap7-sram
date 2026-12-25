@@ -8,7 +8,7 @@ from asap7_sram import array, geom, tech
 from asap7_sram.cells import BITCELLS
 from asap7_sram.cells import bitcell as bitcells
 from asap7_sram.cells.column import Precharge, ReadMux, WriteMux
-from asap7_sram.cells.periphery import END, reference_devices
+from asap7_sram.cells.periphery import BIT, BL_ENTRY, BL_TRACKS, END, reference_devices
 from asap7_sram.verify import drc, lvs
 
 CHAIN = (Precharge, WriteMux, ReadMux)  # in order from the array
@@ -31,7 +31,7 @@ def drawn(request):
 
 # Columns are 216 tall and start at y = 0; odd ones are upside down.
 @pytest.mark.parametrize("drawn,layer,rects", [
-    (Precharge, "v1", [(153, 45, 171, 63)]),
+    (Precharge, "v1", [(153, 27, 171, 45)]),
     (Precharge, "v0", [(x, y, x + 18, y + 18) for x in (99, 261) for y in (-76.5, 922.5)]),
     (WriteMux, "lig", [(230, 402, 246, 418)]),
     (WriteMux, "gcut", [(0, 200, 486, 232)]),
@@ -55,7 +55,7 @@ def test_broken_block_fails_lvs(drawn, layer, rects):
 @pytest.mark.parametrize("drawn,layer,rects,rule", [
     (Precharge, "active", [(0, -135, 324, -10), (0, 874, 324, 999)], "ACTIVE.LUP.1"),
     (WriteMux, "m2", [(12, 27, 20, 45)], "M2.W.1"),
-    (ReadMux, "m1", [(261, 141, 279, 145)], "M1.S.2"),
+    (ReadMux, "m1", [(261, 189, 279, 194)], "M1.S.2"),
 ], ids=["precharge: no well taps", "write mux: thin bitline", "read mux: short BLB pad"], indirect=["drawn"])
 @needs_klayout
 def test_broken_block_fails_drc(drawn, layer, rects, rule, tmp_path):
@@ -131,7 +131,7 @@ def test_bl_and_blb_have_the_same_metal(block):
               for n in ("m2", "v1", "m1", "v0", "lisd", "sdt")}
     for col in range(4):
         length = []
-        for y in (54, 162):
+        for y in (BL_ENTRY if block is Precharge else BL_TRACKS).values():
             pin = kdb.Region(kdb.Box(*map(geom.dbu, (1, 216 * col + y - 2, 3, 216 * col + y + 2))))
             net = {"m2": region["m2"].interacting(pin)}
             for upper, lower in zip(region, list(region)[1:]):
@@ -139,6 +139,31 @@ def test_bl_and_blb_have_the_same_metal(block):
             assert net["sdt"].count() == 1
             length.append(sum(net[m].area() for m in ("m1", "m2")) / geom.dbu(1) ** 2 / 18)
         assert length[0] == pytest.approx(length[1], abs=11)
+
+
+@pytest.mark.parametrize("block", CHAIN)
+def test_every_joint_of_the_straps_connects(block):
+    """With M1 and gates cut between all bits, only its own joint holds a bit on the M3 line."""
+    ly = geom.new_layout()
+    top, ref = block.build(ly, 8), reference_devices(block, 8)
+    lines = [(block.LINES[net], x, column) for net, (x, column) in block.STRAPS.items()]
+    cut = without(ly, top, "m1", *((x - 9, BIT * k - 9, x + 9, BIT * k + 9) for x, *_ in lines for k in range(3)))
+    cut = without(*cut, "gate", *((0, BIT * k - 9, block.DEPTH, BIT * k + 9) for k in range(3)))
+    assert matches(*without(*cut, "v2"), *ref)
+    half = block.STRAP_WIDTH / 2
+    for _, x, column in lines:
+        y = 216 * column + (144 if column % 2 else 72)
+        for bit in range(2):
+            joint = x - half, BIT * bit + y - 9, x + half, BIT * bit + y + 9
+            assert not matches(*without(*cut, "v2", joint), *ref)
+
+
+@needs_klayout
+def test_narrow_via_under_a_strap_fails_drc(tmp_path):
+    ly = geom.new_layout()
+    top = Precharge.build(ly, 4)
+    assert rules(*without(ly, top, "v2"), tmp_path / "control.gds") == set()
+    assert rules(*without(ly, top, "v2", (63, 63, 90, 81)), tmp_path / "damaged.gds") == {"V2.M3.AUX.2"}
 
 
 @pytest.mark.parametrize("units", [0, 6, 260])

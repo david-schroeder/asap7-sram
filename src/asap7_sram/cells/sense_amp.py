@@ -16,14 +16,17 @@ class BitBlock(Block):
     the first and above the last.
 
     Every bit has NMOS at the bottom and top and one well in the middle, from y = WELL to BIT - WELL. The
-    well stays 54 nm away from the left and right edges. A column at the right holds the taps.
+    well stays 54 nm away from the right edge, and from the left one too unless a block says otherwise. A column at
+    the right holds the taps.
     """
 
     SIDE = "column"
     PER = MUX
     WELL: float
+    WELL_LEFT: float = 54
     TAP: float  # x of the tap column's centre
-    M3: dict[str, tuple[float, ...]]  # lines that run the full length of the block
+    M3: dict[str, tuple[float, ...]]  # lines that run the full length of the block, 18 wide
+    WIDE: dict[str, float] = {}  # those that are 36 wide. They are driven through M1 at this x, over their gates
 
     @classmethod
     def build(cls, layout: kdb.Layout, units: int) -> kdb.Cell:
@@ -38,7 +41,8 @@ class BitBlock(Block):
         c.cell.insert(kdb.CellInstArray(end.cell_index(), kdb.Trans()))
         c.cell.insert(kdb.CellInstArray(end.cell_index(), kdb.Trans(0, True, 0, dbu(BIT * bits))))
         for net, xs in cls.M3.items():
-            c.label("m3", xs[0], -END_CELL + 20, net)
+            metal, x = ("m1", cls.WIDE[net]) if net in cls.WIDE else ("m3", xs[0])
+            c.label(metal, x, -END_CELL + 20, net)
         for i in range(bits):
             for metal, x, y, pin in cls._bit_pins():
                 c.label(metal, x, BIT * i + y, cls.nets(i)[pin])
@@ -66,6 +70,8 @@ class BitBlock(Block):
         c = Canvas(layout, f"{cls.NAME}_end")
         cls._frame(c, -END_CELL, 0)
         c.rect("gcut", 0, -END_CELL - 8.5, cls.DEPTH, -END_CELL + 8.5)
+        for x in cls.WIDE.values():
+            c.rect("m1", x - 9, -END_CELL, x + 9, 0)
         return c.cell
 
     @classmethod
@@ -78,14 +84,15 @@ class BitBlock(Block):
             c.rect("fin", 0, y - 3.5, cls.DEPTH, y + 3.5)
         c.rect("boundary", 0, y0, cls.DEPTH, y1)
         for net, xs in cls.M3.items():
+            half = 18 if net in cls.WIDE else 9
             for x in xs:
-                c.rect("m3", x - 9, y0, x + 9, y1)
+                c.rect("m3", x - half, y0, x + half, y1)
         if y1 <= 0:
             c.rect("nselect", 0, y0, split, y1)
             c.rect("pselect", split, y0, cls.DEPTH, y1)
             return
         lo, hi = cls.WELL, BIT - cls.WELL
-        c.rect("well", 54, lo, cls.TAP + 54, hi)
+        c.rect("well", cls.WELL_LEFT, lo, cls.TAP + 54, hi)
         c.rect("pselect", 0, lo, split, hi)
         c.rect("nselect", split, lo, cls.DEPTH, hi)
         for a, b in ((0, lo), (hi, BIT)):
@@ -160,9 +167,10 @@ class SenseAmp(BitBlock):
     DEPTH = 432
     WELL = 243
     TAP = 324
-    M3 = {"SAE": (27,), "SPCB": (243,), "VSS": (63, 207), "VDD": (324,)}
+    M3 = {"SAE": (27,), "SPCB": (279,), "VSS": (72, 216), "VDD": (324,)}
+    WIDE = {"SAE": 63, "SPCB": 207}
     OUTPUTS = {"RDL": 288, "RDLB": BIT - 288}  # M2, y within a bit; they end 16 nm before the right edge
-    _LINES = {"RDL": 99, "TAIL": 135, "RDLB": 171}  # M3, x
+    _LINES = {"RDL": 108, "TAIL": 144, "RDLB": 180}  # M3, x
     _OWN, _OTHER = 288, 252  # M2 tracks in the lower half: this half's output, and the other's
     _CROSSING = (("RDL", _OWN), ("RDLB", _OTHER), ("RDLB", BIT - _OWN), ("RDL", BIT - _OTHER))
 
@@ -201,12 +209,12 @@ class SenseAmp(BitBlock):
         gate_contact(half, 54, 92, 0, 63)     # SAE
         gate_contact(half, 178, 216, 0, 207)  # SPCB
 
-        for x, line in ((63, cls.M3["SAE"][0]), (207, cls.M3["SPCB"][0])):
+        for x, line in ((x, cls.M3[net][0]) for net, x in cls.WIDE.items()):
             wire(half, "m1", x, -36, x, 36)
             for y in (-36, 36):
                 half.square("v1", x, y, 18)
-                wire(half, "m2", min(x, line), y, max(x, line), y)
-                half.square("v2", line, y, 18)
+                half.rect("m2", min(x - 14, line - 23), y - 9, max(x + 14, line + 23), y + 9)
+                half.rect("v2", line - 18, y - 9, line + 18, y + 9)
 
         wire(half, "m1", 54, 117, 54, 216)  # VSS
         half.square("v1", 54, 216, 18)

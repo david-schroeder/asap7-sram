@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from conftest import needs_sim
+from conftest import needs_pdk, needs_sim
 
 from asap7_sram.sim import models, path
 
@@ -12,6 +12,8 @@ CASES = {
     "write": lambda corner, bit: path.write(*SIZE, corner, bit),
     "SAE before the wordline": lambda corner, bit: path.read(*SIZE, corner, bit, sae_delay=-20),
     "write mux off": lambda corner, bit: path.write(*SIZE, corner, bit, select=False),
+    "mask high": lambda corner, bit: path.write(*SIZE, corner, bit, mask=1),
+    "mask low": lambda corner, bit: path.write(*SIZE, corner, bit, mask=0),
 }
 
 
@@ -40,6 +42,26 @@ def test_write(results, corner, bit):
     w = results["write", corner, bit]
     assert w.ok, w
     assert w.wl_delay < w.flip_time < 100
+
+
+@needs_sim
+@each
+def test_write_mask(results, corner, bit):
+    w = results["mask high", corner, bit]
+    assert w.ok and not w.kept and w.flip_time < results["write", corner, bit].flip_time + 5, w
+    w = results["mask low", corner, bit]
+    assert w.kept and w.neighbours_kept and not w.written and w.flip_time is None, w
+
+
+@needs_sim
+@needs_pdk
+def test_line_delay():
+    """Wide lines: the last of 18 bits sees PCHB and the last of 128 rows sees XA soon after the driver's output."""
+    pchb, xa = path.line_delay("PCHB", 128, 72, "BUFx24"), path.line_delay("XA", 128, 72, "AND2x4")
+    for line in (pchb, xa):
+        assert line.driver < line.far < line.driver + 15 and line.far < line.off
+    assert path.line_delay("PCHB", 128, 72, "BUFx5").off > pchb.off + 10
+    assert path.line_delay("PCHB", 128, 36, "BUFx24").off < pchb.off - 3
 
 
 @needs_sim

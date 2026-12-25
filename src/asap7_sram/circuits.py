@@ -77,4 +77,13 @@ WRITE_DRIVER = Circuit("write_driver", ("D", "WDL", "WDLB", "VDD", "VSS"), (
     _p("WDL", "DN", "VDD", 12), _n("WDL", "DN", "VSS", 12),
     _p("WDLB", "D", "VDD", 12), _n("WDLB", "D", "VSS", 12)))
 
-PERIPHERY = (WL_DRIVER, PRECHARGE, READ_MUX, WRITE_MUX, SENSE_AMP, WRITE_DRIVER)
+# The same with NAND gates instead of the last two inverters. With WM low both lines are high, like bitlines during a
+# read, so the cell keeps its data. The series transistors are drawn as two stacks per gate.
+MASKED_WRITE_DRIVER = Circuit("masked_write_driver", ("D", "WM", "WDL", "WDLB", "VDD", "VSS"), (
+    _p("DN", "D", "VDD", 6), _n("DN", "D", "VSS", 6),
+    _p("WDL", "DN", "VDD", 12), _p("WDL", "WM", "VDD", 12),
+    _n("WDL", "DN", "M0", 6), _n("M0", "WM", "VSS", 6), _n("WDL", "DN", "M1", 6), _n("M1", "WM", "VSS", 6),
+    _p("WDLB", "D", "VDD", 12), _p("WDLB", "WM", "VDD", 12),
+    _n("WDLB", "D", "M2", 6), _n("M2", "WM", "VSS", 6), _n("WDLB", "D", "M3", 6), _n("M3", "WM", "VSS", 6)))
+
+PERIPHERY = (WL_DRIVER, PRECHARGE, READ_MUX, WRITE_MUX, SENSE_AMP, WRITE_DRIVER, MASKED_WRITE_DRIVER)
