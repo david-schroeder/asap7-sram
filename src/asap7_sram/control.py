@@ -76,6 +76,11 @@ def _xact(vt: str) -> dict[str, tuple[list[str], list[str]]]:
     return out
 
 
+def _fF(value: str) -> float:
+    """The extraction writes `0.00207126f`, but small values as `4.32133e-19`, in farad."""
+    return float(value[:-1]) if value.endswith("f") else float(value) * 1e15
+
+
 @cache
 def extracted_cell(name: str, vt: str = "rvt", short: float = float("inf")) -> str:
     """A cell of `library` as ngspice subcircuit with all of its capacitance from the PDK's extraction. That
@@ -88,14 +93,17 @@ def extracted_cell(name: str, vt: str = "rvt", short: float = float("inf")) -> s
         if kind[0] == "M":
             devices.append((words[:3], words[4].lower(), int(re.search(r"nfin=(\d+)", line.lower())[1])))
         elif kind.startswith("cc_"):
-            caps.append((*words[:2], float(words[2][:-1])))
+            caps.append((*words[:2], _fF(words[2])))
         else:  # the wires of one net
             formal, inner = _xact(vt)[words.pop()]
             nets = dict(zip(formal, words, strict=True))
             for part in inner:
                 r, a, b, value = part.split()[:4]
                 a, b = (nets.get(n, f"{kind}_{n}") for n in (a, b))
-                (resistors if r[0] == "r" else caps).append((a, b, float(value.rstrip("f"))))
+                if r[0] == "r":
+                    resistors.append((a, b, float(value)))
+                else:
+                    caps.append((a, b, _fF(value)))
     same = {"vss": "VSS"}
 
     def node(n: str) -> str:

@@ -299,7 +299,8 @@ def selections():
 
     return run({**{(c, k): job(c, k) for c in ("TT", "SS", "FF") for k in (0, 3)},
                 "late": job("TT", 3, setup=10.0), "short": job("SS", 0, hold=10.0),
-                "register without delay": job("SS", 0, logic=without_gate(Bank(0, 4), "picked", "pick"))})
+                "shorter": job("SS", 0, hold=40.0),
+                "register without delay": job("SS", 0, hold=40.0, logic=without_gate(Bank(0, 4), "picked", "pick"))})
 
 
 @needs_pdk
@@ -315,4 +316,6 @@ def test_the_bank_is_picked_in_time(selections, corner, bank):
 @needs_sim
 @pytest.mark.parametrize("case", ["late", "short", "register without delay"])
 def test_picking_the_bank_can_fail(selections, case):
+    """The register's delay is worth more than 10 ps of hold time: with it 40 ps are enough, without it they are not."""
+    assert selections["shorter"].ok
     assert not selections[case].ok

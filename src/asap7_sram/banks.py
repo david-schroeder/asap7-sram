@@ -66,8 +66,8 @@ def control_logic(rows: int, bank: Bank, timing: Timing = Timing(), lvt: bool = 
     else:  # an AND3x1 takes 12 ps longer
         n.add("NAND2x1", "half", "ce", bit(0, bank.index & 1))
         n.add("NOR2x1p5", "pick", "half", bit(1, not bank.index >> 1))
-    # At SS, ICGx1 wants ENA 46 ps before CLK, so CLK is late. Then `pick`, which goes away with the inputs, has to be
-    # late as well: the flip-flop wants it from 11 ps before to 17 ps after its clock
+    # At SS, ICGx1 wants ENA about 40 ps before CLK, so CLK is late. Then `pick`, which goes away with the inputs, has
+    # to be late as well: the flip-flop wants it from 11 ps before to 14 ps after its clock
     n.add("BUFx3", "late_clk", "clk")
     n.add("ICGx1", "bank_clk", CLK="late_clk", ENA="ce", SE="ce")
     n.add("HB1xp67", "picked", "pick")
