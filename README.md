@@ -56,14 +56,16 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 
 `asram macro` takes them from `src/asap7_sram/characterized/`. That file belongs to one layout, one set of models and
 one version of the simulation code. If any of them changes, `asram macro` says so and writes views with made-up
-numbers, whose names start with `MADE_UP_`, until `asram characterize` has run again.
+numbers, whose names start with `MADE_UP_`, until `asram characterize` has run again. That can be interrupted: every
+finished simulation is kept in `build/characterize/`. Only macros of one array can be characterized so far, so the
+numbers for larger ones are made up.
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|
 @TABLE@
 
 The times contain the margins at the top of `characterized/__init__.py`, which cover the slowest wires that the PDK
-can be read to have. Outputs drive 5.76 fF and all slews are 20 ps.
+can be read to have. Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs.
 
 ## In OpenROAD-flow-scripts
 

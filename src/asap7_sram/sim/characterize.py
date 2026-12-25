@@ -54,7 +54,8 @@ _KINDS = ("read", "write", "read", "read", "write", "write", "read", "write", "w
 
 def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dict:
     """Everything about one corner, in ps, fF, fJ and uW. `high` is the same macro with the slowest wires of
-    pex.process. `job(name, function, *arguments)` starts one simulation, or a search of several, and `urgent=True` puts it first."""
+    pex.process. `job(name, function, *arguments)` starts one simulation, or a search of several, and `urgent=True`
+    puts it first."""
     usual = (LOAD,) * m.bits
     delay = _worst(job("first access", _delay, m, c, SLEW, usual, LONG, urgent=True).result())
     cycle, tight, pulse = 2 * delay, 1.6 * delay, PULSE * delay
@@ -63,13 +64,17 @@ def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dic
     last = job("slowest slew and largest load", _delay, m, c, SLEWS[-1], (LOADS[-1],) * m.bits, cycle)
     slow = job("slow wires", _delay, high, c, SLEW, usual, cycle)
     energy = job("energy", _energy, m, c, 3 * delay)
-    searched = {(which, kind, names, a, b): job(
-        f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names, kind,
-        c.process, c.voltage, c.temperature, a, b, tight + 1.6 * max(a, b))
-        for which, wires, pairs in (("nominal", m, [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS]),
-                                    ("high", high, [(CONSTRAINT_SLEWS[1],) * 2]))
-        for kind in ("setup", "hold") for names in constraints.GROUPS for a, b in pairs}
+
+    def search(which: str, wires: Model, long: float, pairs: list[tuple[float, float]]) -> dict[tuple, Future]:
+        return {(which, kind, names, a, b): job(
+            f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names, kind,
+            c.process, c.voltage, c.temperature, a, b, long + 1.6 * max(a, b))
+            for kind in ("setup", "hold") for names in constraints.GROUPS for a, b in pairs}
+
+    at = (CONSTRAINT_SLEWS[1],) * 2
+    searched = search("nominal", m, tight, [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS])
     period = _period(m, c, cycle, delay, pulse, job)
+    searched |= search("high", high, tight * _worst(slow.result()) / delay, [at])  # its accesses take longer
     slews = {s: f.result() for s, f in by_slew.items()}
     table, out_slew = _tables(slews, list(zip(_loads(m.bits), (f.result() for f in by_load))))
 
@@ -77,7 +82,6 @@ def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dic
         return {n: [[searched["nominal", kind, names, a, b].result()[n] for b in CONSTRAINT_SLEWS]
                     for a in CONSTRAINT_SLEWS] for names in constraints.GROUPS for n in names}
 
-    at = (CONSTRAINT_SLEWS[1],) * 2
     out = {"clk_to_out": table, "out_slew": out_slew, "setup": constraint("setup"), "hold": constraint("hold"),
            "min_period": period, "min_high": pulse, "min_low": pulse, **energy.result(),
            "checks": {  # what the tables say, and a direct simulation or one with slow wires
