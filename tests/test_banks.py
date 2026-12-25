@@ -84,15 +84,17 @@ def test_the_cells_of_a_bit_fit_into_two_rows(bank):
     assert (wide.width() - register > room) == (bank == Bank(3, 4))
 
 
-@pytest.mark.parametrize("words,bits,number,count", [(256, 36, 1, 2), (264, 8, 2, 1), (512, 18, 2, 1), (512, 32, 2, 2),
+@pytest.mark.parametrize("words,bits,number,count", [(256, 36, 1, 2), (512, 8, 2, 1), (512, 18, 2, 1), (512, 32, 2, 2),
                                                      (1024, 8, 4, 1), (1024, 32, 4, 2), (512, 37, 1, 4),
-                                                     (512, 72, 1, 4), (1028, 8, 4, 1), (2048, 32, 4, 2)])
+                                                     (512, 72, 1, 4), (2048, 8, 4, 1), (2048, 32, 4, 2),
+                                                     (1024, 37, 4, 3), (2048, 39, 4, 3), (2048, 72, 4, 4)])
 def test_choice_of_the_split(words, bits, number, count):
-    """Up to 4 banks of 64 rows, and taller arrays only for what does not fit there."""
+    """Up to 4 banks of 64 rows, and taller arrays only for what does not fit there. A bank gets more than 2 arrays only
+    if nothing else is left."""
     assert assembly.split(words, bits) == (number, count)
 
 
-@pytest.mark.parametrize("words,bits", [(2052, 8), (1024, 37), (512, 145)])
+@pytest.mark.parametrize("words,bits", [(4096, 8), (1024, 73), (2048, 73)])
 def test_impossible_sizes_are_rejected(words, bits):
     with pytest.raises(ValueError):
         assembly.split(words, bits)
@@ -124,10 +126,26 @@ def shared():
     return build(128, 4, number=2, count=2, mask=4)
 
 
-@pytest.fixture(scope="module", params=["four", "masked", "shared", "two", "two of one array, with RVT cells"])
+@pytest.fixture(scope="module")
+def three_high():
+    """4 banks of 3 arrays, with two channels, of which the upper one has a single row of arrays."""
+    return build(256, 3, number=4, count=3)
+
+
+@pytest.fixture(scope="module")
+def four_high():
+    """2 banks of 4 arrays with a shared mask, of which the first bit is needed in both channels. Only one of the two
+    mask registers of an array has room beside the bits, and the other one is among the control logic."""
+    return build(128, 12, number=2, count=4, mask=4)
+
+
+@pytest.fixture(scope="module", params=["four", "masked", "shared", "two", "two of one array, with RVT cells",
+                                        "three_high", "four_high", "four high, own mask"])
 def macro(request):
     if request.param == "two":
         return build(128, 4, number=2, count=2)
+    if request.param == "four high, own mask":
+        return build(256, 3, number=4, count=4, mask=1)
     if request.param.startswith("two of one"):
         return build(128, 3, number=2, count=1, lvt=False)
     return request.getfixturevalue(request.param)
@@ -188,7 +206,9 @@ def test_inputs_are_on_the_left_and_outputs_on_the_right(macro):
         if net not in assembly.SUPPLIES:
             assert (rect[2] == built.width) if net.startswith("rd_out") else rect[0] == 0, net
     ys = [built.pins[f"wd_in[{i}]"][0][1] for i in range(built.bits)]
-    assert ys == sorted(ys)
+    # A group that arrays share is spread over them, so only the groups and the bits in each count up
+    m = built.mask if isinstance(built.arrays[0].block.mask, tuple) else built.bits
+    assert all(part == sorted(part) for part in (ys[::m], *(ys[k:k + m] for k in range(0, built.bits, m))))
     assert len({a.bits for a in built.arrays}) == len(built.arrays) // built.banks  # the same in every bank
 
 
@@ -258,6 +278,53 @@ def test_open_shared_mask_fails_lvs(shared):
     assert not lvs.check(*without(ly, built.cell, "m4", cut(built, 1, y0, y1)), *ref).match
 
 
+def stack_of(built):
+    high = 1 + max(a.row for a in built.arrays)
+    masks = [{a.net(n) for a in built.arrays if a.row == row for n in a.block.pins if n.startswith("w_mask")}
+             for row in range(high)]
+    return assembly._Stack.make(built.arrays[0].block, high, assembly.CLK_WIDTH[len(built.arrays)], built.banks, masks)
+
+
+@needs_pdk
+@needs_openroad
+@pytest.mark.parametrize("fixture,net", [("three_high", n) for n in ("clk", "ce_in", "addr_in[7]", "addr_in[0]")]
+                         + [("four_high", n) for n in ("clk", "ce_in", "w_mask_in[0]")])
+def test_open_trunk_fails_lvs(request, fixture, net):
+    """The M3 that joins the two channels is cut below the upper one."""
+    ly, built, ref = request.getfixturevalue(fixture)
+    assert lvs.check(*without(ly, built.cell, "m3"), *ref).match
+    stack = stack_of(built)
+    (x0, x1), y = stack.trunk[net], stack.channels[1].lines[net][0] - 100
+    assert not lvs.check(*without(ly, built.cell, "m3", (x0, y - 5, x1, y + 5)), *ref).match
+
+
+@needs_pdk
+@needs_openroad
+def test_lines_between_banks_are_those_of_one_row(three_high):
+    """Each of the three rows of arrays has its own bits, and the lines of the upper channel have names of their own."""
+    ly, built, (devices, pins) = three_high
+    assert sorted(a.row for a in built.arrays if a.bank.last) == [0, 1, 2]
+    a, b = "upper_line0[0]", "upper2_line0[0]"
+    swap = {a: b, b: a}
+    assert {a, b} <= {m.g for m in devices}
+    wrong = [replace(m, g=swap.get(m.g, m.g)) for m in devices]
+    assert not lvs.check(ly, built.cell, wrong, pins).match
+
+
+@needs_pdk
+@needs_openroad
+@pytest.mark.parametrize("net", ["VDD", "VSS"])
+def test_open_supply_of_the_third_row_fails_lvs(three_high, net):
+    """All straps that go on through the upper channel, which has arrays on one side only."""
+    ly, built, ref = three_high
+    y, cuts = stack_of(built).channels[1].upper - 20, []
+    for a in (a for a in built.arrays if a.row == 2):
+        for s in (s for s in a.block.plan.straps if s.net == net):
+            x0, _, x1, _ = a.rect((s.x - s.width / 2, 0, s.x + s.width / 2, 0))
+            cuts.append((x0, y - 5, x1, y + 5))
+    assert not lvs.check(*without(ly, built.cell, "m3", *cuts), *ref).match
+
+
 @needs_pdk
 @needs_openroad
 @pytest.mark.parametrize("net", ["ce_in", "addr_in[6]", "addr_in[7]", "addr_in[0]", "clk"])
@@ -301,6 +368,10 @@ def test_line_too_close_to_an_output_fails_drc(four, tmp_path):
 
 
 # --- transistor level ----------------------------------------------------------------------------
+
+# The wires of a macro of 2048 x 39, up to a channel that is as far away from the pins as in 2048 x 72
+UPPER = {"pitch": 17.7, "trunk": 21.0}
+
 
 def address(bank, row, column=3):
     return 64 * bank + 4 * row + column
@@ -349,13 +420,15 @@ def accesses():
     clocked = {k: without_gate(Bank(k, 2), "bank_clk", "late_clk") for k in (0, 1)}
     return run({"TT": job("TT", 420, 1, ()), "SS": job("SS", 560, 1, ()), "FF": job("FF", 360, 1, ()),
                 "SS, RVT": job("SS", 560, 1, (), lvt=False), "4 banks": job("TT", 450, 3, (1, 2)),
+                "two channels": job("TT", 470, 3, (), full=(0, 3), **UPPER),
+                "two channels, SS": job("SS", 620, 3, (), full=(0, 3), **UPPER),
                 "own mask": write(1, 8), "shared mask": write(2, 16),
                 "register always clocked": job("TT", 420, 1, (), logic=clocked)})
 
 
 @needs_pdk
 @needs_sim
-@pytest.mark.parametrize("case", ["TT", "SS", "FF", "SS, RVT", "4 banks"])
+@pytest.mark.parametrize("case", ["TT", "SS", "FF", "SS, RVT", "4 banks", "two channels", "two channels, SS"])
 def test_reads_come_from_the_bank_that_was_addressed(accesses, case):
     """The output keeps its value while ce is low, and a write shows the old word."""
     r = accesses[case]
@@ -394,6 +467,7 @@ def selections():
         return job("SS", 0, hold=hold, rows=128, pitch=17.7, wires=LENGTHS_128, lvt=lvt, logic=logic)
 
     return run({**{(c, k): job(c, k) for c in ("TT", "SS", "FF") for k in (0, 3)},
+                **{(c, k, "upper channel"): job(c, k, **UPPER) for c in ("TT", "SS", "FF") for k in (0, 3)},
                 "late": job("TT", 3, setup=10.0), "short": job("SS", 0, hold=10.0),
                 "shorter": job("SS", 0, hold=40.0),
                 "register without delay": job("SS", 0, hold=40.0, logic=without_gate(Bank(0, 4), "picked", "pick")),
@@ -409,6 +483,7 @@ def selections():
 def test_the_bank_is_picked_in_time(selections, corner, bank):
     """With the setup and hold time of FakeRAM, 50 ps each."""
     assert selections[corner, bank].ok, selections[corner, bank]
+    assert selections[corner, bank, "upper channel"].ok, selections[corner, bank, "upper channel"]
 
 
 @needs_pdk

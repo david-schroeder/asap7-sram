@@ -35,6 +35,10 @@ URGENT = ("PCHB", "SAE", "SPCB"), ("YB0", "YB1", "YB2", "YB3")
 # there. PCHB has 60 fF, and through a single via and 18 nm wide wires it would be off 20 ps later.
 STRAPS = {"PCHB": ("precharge", 99), "SAE": ("sense_amp", 27)}
 HOOK_VIAS = 6  # V1 on each of the two bars of the driver's output
+# How many bits share a bit of the write mask, or in a larger macro how many bits each mask register of an array has.
+# None is no mask. With 1 every bit has a register beside its other one, but (1,) is a shared mask bit of which this
+# array has one bit of data
+Mask = int | tuple[int, ...] | None
 STAGGER = 100  # nm between the ends of M4 lines on neighbouring tracks, more than the 48 of the router's rule
 LANDING = 40  # nm from the cell rows to the control lines' ends. M1 needs 25 from rail to line and 5 past a via.
 
@@ -68,10 +72,18 @@ class Part:
         return [Mos(m.model, self.net(m.d), self.net(m.g), self.net(m.s), m.nfin) for m in self.netlist.devices()]
 
 
-def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = True, mask: int | None = None,
+def shared_masks(mask: Mask, bits: int) -> list[tuple[int, int]]:
+    """(first bit, number of bits) of every mask register that has more to do than for one bit of data."""
+    if not mask or mask == 1:
+        return []
+    sizes = mask if isinstance(mask, tuple) else (mask,) * (bits // mask)
+    return list(zip(itertools.accumulate(sizes, initial=0), sizes))
+
+
+def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = True, mask: Mask = None,
           bank: Bank | None = None) -> list[Part]:
-    """The control logic, then the bit slices, then the registers for mask bits that `mask` bits share. The names are
-    those of the data path and of the macro's pins."""
+    """The control logic, then the bit slices, then the registers for shared mask bits. The names are those of the data
+    path and of the macro's pins."""
     n = (banks.control_logic(rows, bank, timing, lvt, MUX * bits) if bank else
          control(rows, timing, lvt, MUX * bits))
     one = banks.bit_slice(bank, lvt, mask == 1) if bank else bit_slice(lvt, mask == 1)
@@ -83,14 +95,17 @@ def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = True, mas
                                      **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB", "WM")},
                                      **{p: f"{p}[{i}]" for p in one.pins if p.startswith("line")}})
               for i in range(bits)),
-            *(Part(f"mask{i}_", mask_slice(mask), {"mask": f"w_mask_in[{i}]", "WM": f"WM{i * mask}"})
-              for i in range(bits // mask if mask and mask > 1 else 0))]
+            *(Part(f"mask{i}_", mask_slice(size), {"mask": f"w_mask_in[{i}]", "WM": f"WM{first}"})
+              for i, (first, size) in enumerate(shared_masks(mask, bits)))]
 
 
-def line_net(line: str, mask: int | None) -> str:
+def line_net(line: str, mask: Mask) -> str:
     """The net that a line of the data path belongs to. Bits that share a mask bit have one for all their WM."""
     if mask and line.startswith("WM"):
-        return f"WM{int(line[2:]) // mask * mask}"
+        bit = int(line[2:])
+        if isinstance(mask, tuple):
+            return f"WM{max(first for first, _ in shared_masks(mask, sum(mask)) if first <= bit)}"
+        return f"WM{bit // mask * mask}"
     return line
 
 
@@ -122,7 +137,7 @@ def connect(all_parts: list[Part], seat: Seat | None = None) -> dict[str, Net]:
 
 
 def lines(datapath: kdb.Cell, plan: Floorplan, nets: dict[str, Net],
-          mask: int | None = None) -> dict[str, tuple[str, Rect]]:
+          mask: Mask = None) -> dict[str, tuple[str, Rect]]:
     """How far the lines that leave the data path are continued, as metal and rectangle. The control lines go on
     down into the gap below the column blocks, the address and sense lines to the right into the cell rows. Those in
     HOOKED are not among them."""
@@ -159,7 +174,9 @@ def _point(plan: Floorplan, cell: str, pin: str, site: Site) -> tuple[float, flo
 
 
 def place_bits(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net]) -> dict[str, Site]:
-    """Every bit slice in neighbouring rows next to its sense lines, with the shortest wires."""
+    """Every bit slice in neighbouring rows next to its sense lines, with the shortest wires. Mask registers get rows
+    that the bits have left. In a bank these are enough for one or two, and the others get no place here, so that they
+    come below with the control logic."""
     free = {k for k, r in enumerate(plan.cell_rows) if r.x0 == plan.right}
     sites: dict[str, Site] = {}
     for part in all_parts[1:]:
@@ -170,6 +187,7 @@ def place_bits(plan: Floorplan, all_parts: list[Part], nets: dict[str, Net]) -> 
 
 
 def _place_bit(plan: Floorplan, part: Part, nets: dict[str, Net], free: set[int]) -> dict[str, Site]:
+    """Empty for a mask register without room."""
     cells = part.cells()
     width = {n: stdcells.cell(c).width for n, c in cells.items()}
     room = plan.width - plan.right - TAP
@@ -197,6 +215,8 @@ def _place_bit(plan: Floorplan, part: Part, nets: dict[str, Net], free: set[int]
         return abs(plan.cell_rows[first].y + ROW * count / 2 - middle)
 
     if part.netlist.name == "mask_slice":  # wherever the bits have left a row
+        if len(free) < len(lines):
+            return {}
         choices = [sorted(sorted(free, key=far)[:len(lines)])]
     else:
         choices = [range(k, k + len(lines)) for k in sorted(free) if far(k, len(lines)) <= BIT / 4]

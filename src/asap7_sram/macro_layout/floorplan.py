@@ -145,8 +145,8 @@ class Floorplan:
 
 
 def make(bitcell: type[Bitcell], datapath: kdb.Cell, rows: int, cols: int, bottom_rows: int,
-         seat: Seat | None = None, mask: int | None = None, bank: Bank | None = None) -> Floorplan:
-    """Floorplan with `bottom_rows` cell rows below the wordline drivers. `mask` is how many bits share a mask bit."""
+         seat: Seat | None = None, mask: int | tuple[int, ...] | None = None, bank: Bank | None = None) -> Floorplan:
+    """Floorplan with `bottom_rows` cell rows below the wordline drivers. `mask` is that of logic.py."""
     layer = datapath.layout().layer(*tech.LAYERS["boundary"])
     outline = kdb.Region(datapath.begin_shapes_rec(layer)).merged()
     box, nm = outline.bbox(), dbu(1)

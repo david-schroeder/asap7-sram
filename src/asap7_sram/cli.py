@@ -95,7 +95,11 @@ def cmd_macro(args) -> int:
     if args.rows or args.cols:
         words, bits, split = (args.rows or 16) * MUX, (args.cols or 32) // MUX, (1, 1)
     else:
-        words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
+        words, bits = args.words, args.bits
+        try:
+            split = assembly.split(words, bits, args.mask)
+        except ValueError as error:
+            sys.exit(f"asram: {error}")
     number, count = split
     folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
     built = assembly.build(ly, cell, words, bits, folder=folder, lvt=not args.rvt, count=count, number=number,
