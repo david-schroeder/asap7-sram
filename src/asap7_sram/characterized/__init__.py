@@ -2,8 +2,8 @@
 keeps them, with margins on top.
 
 There is one file for each macro, next to this one. It also has a fingerprint of everything that the results depend
-on, part by part: the shapes of the layout, the transistor cards, the capacitance tables, and the code that extracts
-and simulates. `views_of` refuses results with another fingerprint. Margins are not part of it, because the
+on, part by part: the shapes of the layout, the transistor cards, the capacitance tables, the offset of the sense
+amplifiers, and the code that extracts and simulates. `views_of` refuses results with another fingerprint. Margins are not part of it, because the
 file has the results without them.
 """
 import ast
@@ -20,6 +20,7 @@ from .. import config, macro_layout, tech, views
 from ..macro_layout import MacroLayout
 from ..pex import tables
 from ..sim import characterize, extracted, models
+from ..sim.path import OFFSET
 from ..verify import lvs
 from .jobs import Jobs, digest
 
@@ -89,7 +90,10 @@ def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = pri
     interrupted, the next call goes on from there."""
     models_ = [extracted.model(built, layout, level=level) for level in ("nominal", "high")]
     prints = fingerprint(built, layout)
-    jobs = Jobs(config.BUILD / "characterize" / f"{built.cell.name}_{digest(json.dumps(prints))}", JOBS, log)
+    # The circuits follow from the fingerprint. But if that ever misses something, kept results must not be mixed
+    circuits = ["\n".join(extracted.deck(m, 1, dict.fromkeys(range(m.words), 0))) for m in models_]
+    kept = digest(json.dumps([prints, *circuits]))
+    jobs = Jobs(config.BUILD / "characterize" / f"{built.cell.name}_{kept}", JOBS, log)
     path, results, writing = file(built), {}, threading.Lock()
     order = sorted(characterize.CORNERS, key=lambda c: c.process != "TT")
 
@@ -136,7 +140,7 @@ _CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "
 def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
     parts = {"layout": _shapes(layout, built.cell),
              "transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
-             "capacitance table": tables.RULES.read_text()}
+             "capacitance table": tables.RULES.read_text(), "sense amplifier offset": str(OFFSET)}
     parts |= {name: _code((FOLDER.parent / name).read_text()) for name in _CODE}
     return {part: digest(text) for part, text in parts.items()}
 

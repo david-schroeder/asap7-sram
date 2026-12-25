@@ -5,10 +5,12 @@ Only the standard cells and wordline drivers that can influence what is watched 
 wires between them. All other transistors on their nets stay as loads, with both ends at a supply, in up to LOADS
 places along the net.
 
-An input changes once per cycle, `x` before (setup) or after (hold) the rising edge of clk, and to the other value
-every time. A cycle passes if everything that the input controls does the same as in a cycle where `x` is large: the
-same edges at half the supply, none more than LATE later or earlier, and no line that should stay closed gets more
-than access.THRESHOLD of gate drive. What is watched
+For the setup time an input changes once per cycle, `x` before the rising edge of clk, and to the other value every
+time. For the hold time it is right only from a given setup time before the edge to `x` after it, because a timing
+tool grants both at once, and with slow edges the time between can be too short for a latch. A cycle passes if
+everything that the input controls does the same as in a cycle where `x` is large: the same edges at half the supply,
+none more than LATE later or earlier, and no line that should stay closed gets more than access.THRESHOLD of gate
+drive. What is watched
   * addr_in: all wordlines and the select lines of the read mux
   * ce_in: the same, and the latch ACT that starts an access. Its other value must start nothing
   * we_in, wd_in: the output of their register, and for wd_in the inverter after it
@@ -32,6 +34,7 @@ POINTS = 2  # times tried in one simulation, each for a rising and a falling inp
 # 2 n + 3 cycles and makes the gap n + 1 times smaller, and that is fastest with 2
 GROUPS = (("we_in", "wd_in"), ("addr_in",), ("ce_in",))  # tested together. Without ce_in the address does nothing
 LOADS = 4  # for each net and model
+WRONG = 100.0  # ps for which an input is wrong before its setup time, when a hold time is searched for
 SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
 
 
@@ -100,27 +103,32 @@ def _cone(devices: list[Device], of: dict[str, str], nets: set[str]) -> set[str]
     return found
 
 
-def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd: float, temperature: float,
-         clk_slew: float, slew: float, cycle: float) -> dict[str, list[bool]]:
-    """Whether each of the offsets works, for the inputs that are given. The first must be a safe one."""
+def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float]], corner: str, vdd: float,
+         temperature: float, clk_slew: float, slew: float, cycle: float) -> dict[str, list[bool]]:
+    """Whether each of the offsets works, for the inputs that are given: as setup times, or as hold times together with
+    `setup`. The first must be a safe one."""
     pairs = range(len(next(iter(offsets.values()))))
     count = 1 + 2 * len(pairs)
-    first = extracted.START + 1.25 * max(clk_slew, slew) + max(x for xs in offsets.values() for x in xs)
+    ramp = slew / FULL
+    first = (extracted.START + 1.25 * max(clk_slew, slew) + max(x for xs in offsets.values() for x in xs)
+             + (max(setup.values()) if setup else 0))
     clock = access._clock(count, cycle, 0.5, clk_slew / FULL, first)
     stop = first + count * cycle
     lines = [f"vdd {VDD} 0 {vdd}", *f.network.spice(),
              *(f".ic v({n})={vdd * v:g}" for n, v in f.start.items()),
              extracted.source("clk", clock, vdd)]
     for name, pins in f.pins.items():
-        level = int(kind == "hold")  # what the first cycle shall not, or shall, take
-        points = [(0.0, level)]
+        points = [(0.0, 0)]
         if name not in offsets:
             points = [(0.0, int(name == "ce_in"))]  # an access in every cycle
         for i in range(count if name in offsets else 0):
-            x = offsets[name][max(i - 1, 0) // 2]
-            t = first + i * cycle + (x if kind == "hold" else -x)
-            points += [(t - slew / FULL / 2, level), (t + slew / FULL / 2, 1 - level)]
-            level = 1 - level
+            edge, x, value = first + i * cycle, offsets[name][max(i - 1, 0) // 2], 1 - i % 2
+            if setup is None:
+                access._change(points, edge - x, value, ramp)
+            else:
+                access._change(points, edge - setup[name], value, ramp)
+                access._change(points, edge + x, 1 - value, ramp)
+                access._change(points, edge + cycle - setup[name] - ramp - WRONG, value, ramp)
         lines += [extracted.source(pin, points, vdd) for pin in pins]
     nodes = {n for name in offsets for n in f.watched[name]}
     w = extracted.transient(lines, {n: f"v({n})" for n in nodes}, stop, corner, temperature)
@@ -146,17 +154,20 @@ def _run(f: Front, kind: str, offsets: dict[str, list[float]], corner: str, vdd:
             for name in offsets}
 
 
-def search(m: Model, names: tuple[str, ...], kind: str, corner: str, vdd: float, temperature: float, clk_slew: float,
-           slew: float, cycle: float) -> dict[str, float]:
-    """The setup or hold time in ps of the inputs in one of GROUPS, the worse of a rising and a falling one, and up to
-    STEP too long. Slews are 10 to 90 %, and `cycle` has to be long enough for an access after a slow edge."""
-    f, reach = front(m, names), max(clk_slew, slew)
-    safe, risky = 100 + 0.7 * reach, -50 - 0.6 * reach
-    good, bad = dict.fromkeys(names, safe), dict.fromkeys(names, risky)
+def search(m: Model, names: tuple[str, ...], setup: dict[str, float] | None, corner: str, vdd: float,
+           temperature: float, clk_slew: float, slew: float, cycle: float) -> dict[str, float]:
+    """The setup time in ps of the inputs in one of GROUPS, or the hold time that they need together with `setup`. It is
+    the worse of a rising and a falling one, and up to STEP too long. Slews are 10 to 90 %, and `cycle` has to be long
+    enough for an access after a slow edge."""
+    f, reach, kind = front(m, names), max(clk_slew, slew), "hold" if setup else "setup"
+    safe, least = 100 + 0.7 * reach, dict.fromkeys(names, -50 - 0.6 * reach)
+    if setup:
+        least = {n: max(x, -setup[n]) for n, x in least.items()}  # there an input would never be right
+    good, bad = dict.fromkeys(names, safe), dict(least)
     while (gap := max(good[n] - bad[n] for n in names)) > STEP:
         points = min(POINTS, math.ceil(gap / STEP) - 1)
         tried = {n: [good[n] - (good[n] - bad[n]) * k / (points + 1) for k in range(1, points + 1)] for n in names}
-        works = _run(f, kind, {n: [safe, *xs] for n, xs in tried.items()}, corner, vdd, temperature, clk_slew, slew,
+        works = _run(f, setup, {n: [safe, *xs] for n, xs in tried.items()}, corner, vdd, temperature, clk_slew, slew,
                      cycle)
         for n in names:
             fails = [*works[n], False].index(False)
@@ -164,8 +175,8 @@ def search(m: Model, names: tuple[str, ...], kind: str, corner: str, vdd: float,
                 raise RuntimeError(f"{n} does not work with a {kind} time of {safe} ps")
             xs = [good[n], *tried[n], bad[n]]
             good[n], bad[n] = xs[fails - 1], xs[fails]
-    if any(bad[n] == risky for n in names):
-        raise RuntimeError(f"an input still works with a {kind} time of {risky} ps")
+    if any(bad[n] == least[n] for n in names):
+        raise RuntimeError(f"an input still works with a {kind} time of about {min(least.values()):.0f} ps")
     if any(good[n] == safe for n in names):
         raise RuntimeError(f"an input only works with a {kind} time of {safe} ps, where the search starts")
     return good

@@ -71,14 +71,26 @@ def test_views_have_no_made_up_numbers(macro, described, tmp_path):
     assert not any("MADE" in p.name or "Made up" in p.read_text() for p in files)
 
 
+@pytest.mark.parametrize("setup, hold, top", [(80, 60, 1), (60, 40, 1), (78, -4, 0.87), (30, 20, 0.75)])
+def test_short_inputs_turn_back_before_the_supply(setup, hold, top):
+    """With slow edges an input can be right for less time than an edge takes. It still passes half the supply at the
+    times that are asked for."""
+    points = access._wave([access.Op(0)] * 3, lambda op: 1, 700, setup, hold, slew=100, first=400)
+    times, levels = zip(*points)
+    assert list(times) == sorted(times) and max(levels) == pytest.approx(top)
+    w = access._Waves([[t * 1e-12, v] for t, v in points], ["in"])
+    for rising, x in ((True, -setup), (False, hold)):
+        assert w.crossings("in", 0.5, rising, 0, 3000) == pytest.approx([400 + 700 * i + x for i in range(3)])
+
+
 def test_search_finds_the_shortest_time_that_works(monkeypatch):
     """Or says that there is none in its range, instead of returning where it started."""
     monkeypatch.setattr(constraints, "front", lambda m, names: None)
 
     def search(shortest: float) -> float:
-        monkeypatch.setattr(constraints, "_run", lambda f, kind, offsets, *_: {
+        monkeypatch.setattr(constraints, "_run", lambda f, setup, offsets, *_: {
             n: [i == 0 or x >= shortest for i, x in enumerate(xs)] for n, xs in offsets.items()})
-        return constraints.search(None, ("we_in",), "setup", "TT", 0.7, 25, 80, 80, 600)["we_in"]
+        return constraints.search(None, ("we_in",), None, "TT", 0.7, 25, 80, 80, 600)["we_in"]
 
     assert 20 <= search(20) <= 20 + constraints.STEP
     for shortest, complaint in ((1000, "where the search starts"), (-1000, "still works")):
@@ -101,6 +113,7 @@ def test_margins_cover_what_they_are_for(results):
         assert table == pytest.approx(direct, abs=3), corner  # the table is a sum of two changes
         nominal, slow = r["checks"]["slow wires"]
         assert nominal < slow < characterized.DELAY * nominal, corner
+        assert characterized.CONSTRAINT >= characterize.SPARE
         for kind in ("setup", "hold"):
             for pin in INPUTS:
                 nominal, slow = r["checks"][f"{kind} of {pin}, slow wires"]

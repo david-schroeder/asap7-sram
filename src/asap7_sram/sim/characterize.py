@@ -46,6 +46,7 @@ SLEWS = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0)  # ps, 10 to 90 %
 LOADS = (1.44, 2.88, 5.76, 11.52, 23.04, 46.08, 92.16)  # fF
 CONSTRAINT_SLEWS = (5.0, 80.0, 320.0)  # ps. At 20 ps, interpolation is within 1.6 ps or on the safe side
 SLEW, LOAD = 20.0, 5.76  # where only the other one varies, and for everything that is not a table
+SPARE = 10.0  # ps more than the setup time that was found, while the hold time is searched. The views promise more
 PULSE = 0.25  # part of the time from clock to output that clk is high or low at least
 LONG = 1000.0  # ps, a cycle that is long enough at any corner
 _KINDS = ("read", "write", "read", "read", "write", "write", "read", "write", "write", "read", "read", "read", "write",
@@ -64,17 +65,25 @@ def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dic
     last = job("slowest slew and largest load", _delay, m, c, SLEWS[-1], (LOADS[-1],) * m.bits, cycle)
     slow = job("slow wires", _delay, high, c, SLEW, usual, cycle)
     energy = job("energy", _energy, m, c, 3 * delay)
+    searched, at = {}, (CONSTRAINT_SLEWS[1],) * 2
 
-    def search(which: str, wires: Model, long: float, pairs: list[tuple[float, float]]) -> dict[tuple, Future]:
-        return {(which, kind, names, a, b): job(
-            f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names, kind,
-            c.process, c.voltage, c.temperature, a, b, long + 1.6 * max(a, b))
-            for kind in ("setup", "hold") for names in constraints.GROUPS for a, b in pairs}
+    def search(kind: str, which: str, wires: Model, long: float, *pairs: tuple[float, float]) -> None:
+        for names in constraints.GROUPS:
+            for a, b in pairs:
+                setup = None
+                if kind == "hold":
+                    setup = {n: x + SPARE for n, x in searched[which, "setup", names, a, b].result().items()}
+                searched[which, kind, names, a, b] = job(
+                    f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names,
+                    setup, c.process, c.voltage, c.temperature, a, b, long + (3 if setup else 1.6) * max(a, b))
 
-    at = (CONSTRAINT_SLEWS[1],) * 2
-    searched = search("nominal", m, tight, [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS])
+    pairs = [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS]
+    search("setup", "nominal", m, tight, *pairs)
     period = _period(m, c, cycle, delay, pulse, job)
-    searched |= search("high", high, tight * _worst(slow.result()) / delay, [at])  # its accesses take longer
+    longer = tight * _worst(slow.result()) / delay  # accesses take longer with slow wires
+    search("setup", "high", high, longer, at)
+    search("hold", "nominal", m, tight, *pairs)
+    search("hold", "high", high, longer, at)
     slews = {s: f.result() for s, f in by_slew.items()}
     table, out_slew = _tables(slews, list(zip(_loads(m.bits), (f.result() for f in by_load))))
 

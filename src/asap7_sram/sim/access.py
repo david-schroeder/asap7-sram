@@ -174,9 +174,23 @@ def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float,
     for i, op in enumerate(ops):
         edge, v = first + i * cycle, value(op)
         for t, level in ((edge - setup, v), (edge + hold, 1 - v)):
-            if level != points[-1][1]:
-                points += [(t - slew / 2, points[-1][1]), (t + slew / 2, level)]
+            _change(points, t, level, slew)
     return points
+
+
+def _change(points: list[tuple[float, float]], t: float, level: int, slew: float) -> None:
+    """Let an input go to `level`, half way at `t`. If its last edge is not over by then, it turns back where the two
+    edges cross, and does not get to the supply."""
+    old = points[-1][1]
+    if level == old:
+        return
+    if t - slew / 2 < points[-1][0]:
+        last = points.pop()[0] - slew / 2
+        part = 0.5 + (t - last) / slew / 2
+        points.append(((last + t) / 2, old * part + (1 - old) * (1 - part)))
+    else:
+        points.append((t - slew / 2, old))
+    points.append((t + slew / 2, level))
 
 
 def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: control.Netlist,
