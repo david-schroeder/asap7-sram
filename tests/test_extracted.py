@@ -17,7 +17,7 @@ from asap7_sram.pex.reduce import Network, drop_small_caps, eliminate, merge_fin
 from asap7_sram.sim import access, extracted
 from asap7_sram.sim.access import Op
 
-TOLERANCE = 0.05  # between the delays of both simulations. They are 2.5 % apart here, 2 to 4 % with eight bits
+TOLERANCE = 0.03  # between the delays of both simulations. With eight bits they are less than 1 % apart
 CYCLE = 400
 FAR, NEAR = 3, 63
 MEMORY = {FAR: 0b10, NEAR: 0b10}

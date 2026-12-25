@@ -16,9 +16,9 @@ Nothing has been measured on silicon, and the PDK is a predictive one that nobod
 | Write mask | optional, one bit of it per bit of data; makes the circuits 54 nm wider |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 64 × 72 |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm. DRC clean, and LVS matches |
-| Clock to output | 346 ps at TT, 511 ps at SS, 256 ps at FF, simulated from the layout, see below |
+| Clock to output | 346 ps at TT, 511 ps at SS, 256 ps at FF, simulated from the layout, with margins, see below |
 | Shortest cycle | 487 ps at TT, 728 ps at SS, 360 ps at FF |
-| The same for 256 words | 366 ps at TT, 420 ps at SS, 319 ps at FF for one array of 64 × 60, without the wires between the arrays; 333, 388 and 294 ps with `--lvt` |
+| Clock to output for 256 words | before margins and at 0.7 V at every corner: 366 ps at TT, 420 ps at SS, 319 ps at FF for one array of 64 × 60, without the wires between the arrays; 333, 388 and 294 ps with `--lvt` |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
