@@ -31,11 +31,11 @@ VALUES = {
     # bitline to those blocks, stub is their contact. rmux is the way to the read mux with its contact
     "bl_ohm": (7.204, 25.16, 25.16),
     "bl": (0.01433, 0.02916, 0.03589),
-    "bl_end": (0.197, 0.4728, 0.5742),
+    "bl_end": (0.2158, 0.4942, 0.601),
     "bl_pre_ohm": (34.22, 119.5, 119.5),
     "bl_wmux_ohm": (61.23, 213.9, 213.9),
-    "bl_rmux_ohm": (132.3, 380.1, 508.3),
-    "bl_stub_ohm": (46.65, 78.76, 210.8),
+    "bl_rmux_ohm": (133.5, 384.3, 512.5),
+    "bl_stub_ohm": (47.25, 80.86, 212.9),
     # wordline: per column, then from the driver to the first column. wlb is the net between the driver's two stages
     "wl_ohm": (14.41, 50.33, 50.33),
     "wl": (0.03721, 0.0934, 0.1167),
@@ -45,31 +45,42 @@ VALUES = {
     "wlb_wl": (0.00558, 0.3343, 0.3891),
     "wlb_in": (0.006306, 0.06888, 0.08102),
     # sense lines, from the farthest of the 4 columns to the amplifier. tail is the net above its foot
-    "rdl_ohm": (260, 505.2, 1053),
-    "rdl": (0.375, 0.9434, 1.145),
-    "rdl_rdlb": (0.0668, 0.3225, 0.3821),
-    "tail": (0.06025, 0.0708, 0.09189),
+    "rdl_ohm": (260.6, 507.1, 1055),
+    "rdl": (0.3714, 0.9393, 1.14),
+    "rdl_rdlb": (0.06542, 0.321, 0.3801),
+    "tail": (0.06008, 0.0706, 0.09164),
     "tail_sae": (0, 0.1636, 0.1895),
-    "tail_rdl": (0.0387, 0.127, 0.1529),
+    "tail_rdl": (0.03864, 0.1269, 0.1528),
     # write lines, from the farthest column to the driver, and its input. dn is the net between its two stages
-    "wdl_ohm": (139.6, 250.1, 488.3),
-    "wdl": (0.4359, 1.251, 1.511),
+    "wdl_ohm": (137.9, 246.8, 484.6),
+    "wdl": (0.4385, 1.254, 1.515),
     "d_ohm": (178.8, 355.8, 746.1),
     "d": (0.1519, 0.9976, 1.184),
     "dn": (0.07441, 0.5429, 0.645),
     "dn_d": (0.01699, 0.1845, 0.2182),
     "dn_wdl": (0.01098, 0.3403, 0.3963),
-    # control lines over the column blocks: per bit of 4 columns. The wire has wl_ohm per column
-    "pchb": (0.2403, 1.408, 1.714),
-    "pchb_end": (0.0561, 0.1981, 0.2538),
-    "spcb": (0.1902, 0.5998, 0.7368),
-    "spcb_end": (0.06669, 0.08067, 0.1096),
-    "sae": (0.1783, 0.4411, 0.5513),
-    "sae_end": (0.06338, 0.07685, 0.1048),
-    "yb": (0.1884, 0.4688, 0.5865),
-    "yb_end": (0.02568, 0.02839, 0.03381),
-    "wy": (0.2204, 0.6727, 0.834),
-    "wy_end": (0.03033, 0.03332, 0.03931),
+    # control lines over the column blocks: per bit of 4 columns, and what is left at the end where they are driven.
+    # lead is the way from the pin to the wide line
+    "pchb": (0.3317, 1.512, 1.845),
+    "pchb_end": (0.07515, 0.2199, 0.281),
+    "pchb_ohm": (10.13, 11.63, 14.68),
+    "pchb_lead_ohm": (2.266, 20.07, 34.57),
+    "spcb": (0.2162, 0.6295, 0.7739),
+    "spcb_end": (0.0833, 0.09965, 0.1333),
+    "spcb_ohm": (26.31, 28.14, 30.32),
+    "spcb_lead_ohm": (8.806, 35.18, 83.54),
+    "sae": (0.1888, 0.4531, 0.5663),
+    "sae_end": (0.07029, 0.08474, 0.1146),
+    "sae_ohm": (26.31, 28.06, 30.34),
+    "sae_lead_ohm": (0, 20.68, 57.38),
+    "yb": (0.3039, 0.6009, 0.7516),
+    "yb_end": (0.05424, 0.06103, 0.07461),
+    "yb_ohm": (19.3, 26.68, 27.25),
+    "yb_lead_ohm": (5.206, 17.27, 39.04),
+    "wy": (0.3315, 0.7997, 0.9928),
+    "wy_end": (0.06088, 0.06824, 0.08296),
+    "wy_ohm": (19.3, 26.68, 27.27),
+    "wy_lead_ohm": (5.283, 17.83, 39.48),
     # predecoded address lines: per row they pass (with bl_ohm), and per wordline driver they feed
     "xa": (0.01884, 0.02541, 0.03126),
     "xa_load": (0.07004, 0.1873, 0.2345),
@@ -88,7 +99,7 @@ def values(level: str = "nominal") -> dict[str, float]:
 def measure(level: str = "nominal") -> dict[str, float]:
     """The same from new extractions."""
     from .. import geom, macro  # these need the PDK's Python package only when something is measured
-    from ..cells import BITCELLS
+    from ..cells import BITCELLS, load_block
     from .extract import extract
 
     proc = process(level)
@@ -184,12 +195,28 @@ def measure(level: str = "nominal") -> dict[str, float]:
     out["d_ohm"] = max(e.resistance("D0", n) for n in gates(e, "D0"))
 
     # --- control lines: per bit of 4 columns, and what one bit does not explain
-    for name, net in (("pchb", "PCHB"), ("spcb", "SPCB"), ("sae", "SAE"), ("yb", "YB"), ("wy", "WY")):
+    def along(x, net):
+        """ohm of a control line per bit, and from its pin to the first bit. Compares the same gate in the bits 2 to 4
+        of 0 to 5, where the ends of the line no longer matter."""
+        same = defaultdict(list)
+        for m in x.devices:
+            if x.net[m.g] == net:
+                same[round(4000 * m.x), round(4000 * m.y) % 3456].append((m.y, m.g))
+        _, _, a, b, c, _ = (g for _, g in sorted(same[min(same)]))
+        each = (x.resistance(net, c) - x.resistance(net, a)) / 2
+        return each, max(x.resistance(net, a) - stub(x, net, a, b) - 3 * each, 0)
+
+    for name, net, block in (("pchb", "PCHB", "precharge"), ("spcb", "SPCB", "sense_amp"), ("sae", "SAE", "sense_amp"),
+                             ("yb", "YB", "read_mux"), ("wy", "WY", "write_mux")):
         nets = [net] if net in e.pins else [f"{net}{i}" for i in range(4)]
         small, large = (sum(x.total(n) for n in nets) / len(nets) for x in (e, wide))
         inside = out["tail_sae"] if net == "SAE" else 0
         out[name] = large - small - inside
         out[f"{name}_end"] = 2 * small - large
+        layout = geom.new_layout()
+        long = extract(layout, load_block(block).build(layout, 24), proc)
+        ohms = [along(long, n) for n in nets]
+        out[f"{name}_ohm"], out[f"{name}_lead_ohm"] = (sum(x) / len(nets) for x in zip(*ohms))
 
     # --- predecoded address lines: end + rows * line + drivers * load. With 4, 8 and 16 rows an XA line feeds 2, 2
     # and 4 drivers, an XB line 2, 4 and 4

@@ -16,14 +16,16 @@ Frames, in nm. The first row or column starts at 0, the same as in the bitcell, 
 
 Column blocks in order from the array: precharge, write_mux, read_mux, sense_amp, write_driver.
   * M2 supply rails cross every block from edge to edge, 18 wide: VSS at y = 216 k, VDD at 108 + 216 k.
-  * Bitlines enter on M2 at the bitcell's positions and end in read_mux, the last block that needs them.
+  * Bitlines enter precharge on M2 at the bitcell's positions, 54 and 162. It moves them to BL_TRACKS, 18 nm
+    closer to VSS, where they stay until they end in read_mux, the last block that needs them.
   * MUX = 4 columns make a bit, 864 tall. Within a bit, RDL (378) and RDLB (486) go from read_mux to
     sense_amp on M2, on the tracks that BL1 and BL2 leave free. WDL (396) and WDLB (492) go from
     write_driver to write_mux on M4, 24 wide. Both blocks have a V3 landing there, and the macro draws
     the M4 between them. No other block may use M4 there.
   * Minimum-width M4 must be on tracks 48 apart (M4.AUX.2). Ours are at 12 + 48 k, which holds as long as
     column 0 is at a multiple of 48.
-  * Control lines run the full length of the block along y, so that they can be driven from one end.
+  * Control lines run the full length of the block along y, so that they can be driven from one end. They are
+    entered on 18 nm wide M1, and most of their length is a wide M3 line.
 
 Row blocks: the wordline leaves at the top edge on M1, 18 wide, centred on x = 54 like in the bitcell.
 
@@ -42,6 +44,8 @@ from ..verify.lvs import Mos
 
 END = 270
 BIT = MUX * 216
+BL_ENTRY = {"BL": 54, "BLB": 162}  # M2, y within a column, as in the bitcell
+BL_TRACKS = {"BL": 36, "BLB": 180}  # the same from the right edge of precharge on
 READ_TRACKS = {"RDL": 378, "RDLB": 486}  # M2, y within a bit
 WRITE_TRACKS = {"WDL": 396, "WDLB": 492}  # M4, y within a bit
 
@@ -89,11 +93,12 @@ def edge_pins(block: type[Block], units: int) -> list[tuple[str, float, float, s
         out += [("m2", x, 216 * c + 108, "VDD") for c in range(units)]
     names = [block.nets(i) for i in range(units // block.PER)]
     if block.NAME in ("precharge", "write_mux", "read_mux"):
-        ends = (1,) if block.NAME == "read_mux" else (1, block.DEPTH - 1)
+        ends = [(1, BL_ENTRY if block.NAME == "precharge" else BL_TRACKS)]
+        if block.NAME != "read_mux":
+            ends.append((block.DEPTH - 1, BL_TRACKS))
         for c in range(units):
-            for net, y in (("BL", 54), ("BLB", 162)):
-                y = 216 * c + (216 - y if c % 2 else y)
-                out += [("m2", x, y, names[c][net]) for x in ends]
+            for x, tracks in ends:
+                out += [("m2", x, 216 * c + (216 - y if c % 2 else y), names[c][net]) for net, y in tracks.items()]
     for i in range(0, units, MUX):
         at = 216 * i
         if block.NAME in ("read_mux", "sense_amp"):

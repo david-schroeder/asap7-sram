@@ -15,7 +15,7 @@ from asap7_sram.sim import access, models
 from asap7_sram.sim.access import Op
 
 ROWS = (4, 8, 16, 32, 64)
-CYCLE = {"TT": 395, "SS": 470, "FF": 345}  # ps, the shortest that work, in steps of 5 ps
+CYCLE = {"TT": 395, "SS": 470, "FF": 340}  # ps, the shortest that work, in steps of 5 ps
 
 # Column 3 of the first and of the last row. Only bits 0 and 7 are modelled. The amplifier's offset is against
 # both of ONE's bits, and against none of OTHER's.

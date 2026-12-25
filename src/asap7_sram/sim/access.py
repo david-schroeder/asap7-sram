@@ -191,7 +191,8 @@ def _circuit(d: _Deck, rows: int, cols: int, bits: tuple[int, ...], logic: contr
         if kind in ("xa", "xb"):
             d.ladder(p, p, rows, v["bl_ohm"], v[kind])
         else:
-            d.ladder(p, p, n_bits, MUX * v["wl_ohm"], v[kind])
+            d.wire(p, f"{p}_in", v[f"{kind}_lead_ohm"], 0)
+            d.ladder(f"{p}_in", p, n_bits, v[f"{kind}_ohm"], v[kind])
     d.clock(n_bits, wires)
 
     # --- rows. XA and XB arrive from the last row's side ---------------------------------------
