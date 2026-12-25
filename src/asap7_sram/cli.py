@@ -94,8 +94,6 @@ def cmd_macro(args) -> int:
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
     print(f"{built.cell.name}: {built.plan.width / 1000:.3f} x {built.plan.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
-    for old, new in macro_layout.replaced(args.rows).items():
-        print(f"  {new} instead of {old}, which breaks a design rule")
     wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
     described = macro_layout.description(built)
     print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
@@ -134,7 +132,7 @@ def _path_report(args, corner: str) -> tuple[bool, list[str]]:
 
 
 def cmd_path(args) -> int:
-    print(f"{args.rows} rows x {args.cols} columns, {args.vdd} V, 27 C, estimated wires, "
+    print(f"{args.rows} rows x {args.cols} columns, {args.vdd} V, 27 C, nominal extracted wires, "
           f"{1000 * path.OFFSET:.0f} mV assumed offset in the sense amplifier")
     models.osdi()
     with ThreadPoolExecutor(len(models.CORNERS)) as pool:

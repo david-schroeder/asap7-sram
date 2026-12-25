@@ -2,16 +2,20 @@
 import re
 import shutil
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
 import klayout.db as kdb
 import pytest
 from conftest import needs_pdk, needs_sim, without
 
-from asap7_sram import array, config, geom, macro, pex
+from asap7_sram import array, config, control, geom, macro, pex
 from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
-from asap7_sram.pex.process import EPS0, EPS_METAL, Z, per_um
+from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
+from asap7_sram.pex.values import measure, values
+from asap7_sram.pex.wires import LENGTHS
+from asap7_sram.pex.wires import measure as measure_wires
 from asap7_sram.sim import ngspice
 from asap7_sram.verify import lvs
 
@@ -218,6 +222,31 @@ def test_a_different_net_is_noticed(tile, monkeypatch):
 
 # --- against xACT and in ngspice ------------------------------------------------------
 
+def test_source_and_drain_on_either_side(monkeypatch):
+    """LVS puts the source on either side. In a stack of transistors the inner nets are only known once the outer
+    ones are, whichever transistor comes first and however it is turned."""
+    ly = geom.new_layout()
+    top = load_block("wl_driver").build(ly, 4, (2, 2))
+    extractor = pex.extract.__globals__["_Extractor"]
+    find = extractor._devices
+
+    def nets(change):
+        def devices(self):
+            find(self)
+            self.devices = change(self.devices)
+        monkeypatch.setattr(extractor, "_devices", devices)
+        e = pex.extract(ly, top)
+        return sorted((d.name, e.net[d.d], e.net[d.g], e.net[d.s]) for d in e.devices)
+
+    def turned(devices, every):
+        return [(ch, x, y, c, g, a) if i % every == 0 else (ch, x, y, a, g, c)
+                for i, (ch, x, y, a, g, c) in enumerate(devices)]
+
+    first = nets(list)
+    for every in (1, 2, 3):
+        assert nets(lambda d: turned(d, every)) == nets(lambda d: turned(d, every)[::-1]) == first
+
+
 @needs_pdk
 def test_standard_cells_against_xact():
     """Net totals of cells that were not used to fit process.py."""
@@ -255,3 +284,37 @@ def test_netlist_runs_in_ngspice(sense):
         circuit += f"x{i} a{i} b{i} sae vdd vdd 0 amp\n.ic v(a{i})={a} v(b{i})={b}\n"
     last = ngspice.run(circuit, {"tran": ("tran 0.5p 120p", ["v(a0)", "v(b0)", "v(a1)", "v(b1)"])})["tran"][-1]
     assert last[1] < 0.07 and last[2] > 0.63 and last[3] > 0.63 and last[4] < 0.07
+
+
+@pytest.fixture(scope="module")
+def measured():
+    with ProcessPoolExecutor(len(LEVELS)) as pool:
+        return dict(zip(LEVELS, pool.map(measure, LEVELS)))
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_the_constants_for_simulations_are_up_to_date(measured, level):
+    """If this fails after a change to a cell or to process.py, see pex/values.py."""
+    assert measured[level] == pytest.approx(values(level), rel=2e-3, abs=1e-5)
+    other = LEVELS[LEVELS.index(level) - 1]
+    assert measured[level] != pytest.approx(values(other), rel=2e-3, abs=1e-5)
+
+
+@needs_pdk
+def test_every_wire_of_the_control_logic_has_a_length():
+    """After a change to the control logic run `python -m asap7_sram.pex.wires`."""
+    def nets(*netlists):
+        return {net for n in netlists for g in n.gates for net in g.nets.values()}
+
+    assert nets(control.control(16), control.bit_slice()) == LENGTHS.keys()
+    longer = control.Timing(sense=("AND2x2",) * 4)
+    assert nets(control.control(16, longer), control.bit_slice()) - LENGTHS.keys() == {"s3"}
+
+
+@needs_pdk
+@pytest.mark.skipif(shutil.which("openroad") is None, reason="openroad not found")
+def test_the_wire_lengths_are_up_to_date():
+    """Another version of OpenROAD places the cells differently, so only the sum has to be close."""
+    now = measure_wires()
+    assert now.keys() == LENGTHS.keys()
+    assert sum(now.values()) == pytest.approx(sum(LENGTHS.values()), rel=0.15)

@@ -4,8 +4,8 @@ A generator for real SRAM layouts in the [ASAP7](https://github.com/The-OpenROAD
 predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no SRAM.
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
-is clean and matches its netlist, but it has not been simulated with its real wires yet. The timing and power in
-its views are made up and marked so. Do not use it in a design.
+is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 299 ps from clock to output
+at TT and 0.7 V. The timing and power in its views are still made up and marked so. Do not use it in a design.
 
 | | |
 |---|---|
@@ -13,6 +13,8 @@ its views are made up and marked so. Do not use it in a design.
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm |
+| Clock to output | 299 ps at TT, 353 ps at SS, 257 ps at FF, 0.7 V |
+| Shortest cycle | 395 ps at TT, 470 ps at SS, 345 ps at FF, 0.7 V |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 |
 | Simulation | holds, reads and writes at TT, FF and SS, 0.7 V, without device mismatch |
@@ -51,7 +53,7 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 2. ~~LVS, validated on the PDK's standard cells~~
 3. ~~Array with dummy, edge and well-tap cells~~
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
-5. First macro: 64 × 8, 4:1 column mux (drawn, to be simulated with its wires)
+5. ~~First macro: 64 × 8, 4:1 column mux~~
 6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, real timing
    and power numbers are missing)
 7. Larger and faster macros: words split over several arrays, 128 rows, write masks, other column muxes, and one
@@ -70,8 +72,9 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
   6 to 9 % below the ASAP7 paper.
 - `asram extract` finds wire and contact resistance and capacitance, compared with OpenRCX and with the PDK's own
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
-  setting in `pex/process.py`. `asram path` and the control logic still use older estimates that are about
-  two times too fast.
+  setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
+  lengths in the 64 × 8 macro with the values of an average wire.
+- At FF and 0.77 V the first macro opens its wordline 1 ps before the precharge is off. The data was still right.
 - The sense amplifier's 30 mV offset in the simulations is an assumption.
 
 ## Licence

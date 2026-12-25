@@ -640,21 +640,33 @@ class _Extractor:
             if names.setdefault(root, number) != number or back.setdefault(number, root) != root:
                 raise RuntimeError(f"net {net.expanded_name()} differs from the LVS extraction")
 
-        devices = []
+        waiting = []
         for ch, x, y, left, gate, right in self.devices:
             dev = at.pop((round(x), round(y)), None)
             if dev is None or dev.device_class().name != ch.layer:
                 raise RuntimeError(f"no {ch.layer} at {x * _NM:.1f}, {y * _NM:.1f} nm in the LVS extraction")
             s, g, d = (dev.net_for_terminal(t) for t in "SGD")
             match(gate, g)
-            # LVS puts the source on either side
-            if names.get(self.wired.find(left), s.cluster_id) != s.cluster_id or \
-                    names.get(self.wired.find(right), d.cluster_id) != d.cluster_id or \
-                    back.get(s.cluster_id, self.wired.find(left)) != self.wired.find(left):
-                left, right = right, left
-            match(left, s)
-            match(right, d)
-            devices.append((dev.id(), ch, x, y, right, gate, left))
+            waiting.append(((dev.id(), ch, x, y), left, gate, right, s, d))
+
+        # LVS puts the source on either side, so take the transistors with a named side first. A guess for one
+        # without could be wrong, and is only made when there are no others.
+        devices, guess = [], False
+        while waiting:
+            later = []
+            for device, left, gate, right, s, d in waiting:
+                on_left, on_right = (names.get(self.wired.find(n)) for n in (left, right))
+                if on_left is on_right is None and not guess:
+                    later.append((device, left, gate, right, s, d))
+                    continue
+                guess = False
+                if on_left not in (None, s.cluster_id) or on_right not in (None, d.cluster_id):
+                    left, right = right, left
+                match(left, s)
+                match(right, d)
+                devices.append((*device, right, gate, left))
+            guess = len(later) == len(waiting)
+            waiting = later
         if at:
             raise RuntimeError(f"{len(at)} devices of the LVS extraction were not found")
         given = {n.cluster_id: n.name.split(",")[0] or f"x{n.expanded_name().lstrip('$')}"

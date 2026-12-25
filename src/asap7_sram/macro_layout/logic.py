@@ -15,9 +15,6 @@ from . import stdcells
 from .floorplan import BIT, ROW, TAP, Floorplan, Rect
 from .openroad import Net, Site
 
-# These cells break SDT.ACTIVE.AUX.2, see tests/test_pdk_baseline.py. The replacements are the next larger
-# buffers that do not: 9 and 15 fins at the output instead of 6 and 12.
-CLEAN = {"BUFx2": "BUFx3", "BUFx4f": "BUFx5"}
 # In the layout of these cells the netlist's stack of transistors is upside down, see INPUT_ORDER_DIFFERS there.
 # All their inputs do the same, so the logic is right, but LVS needs the order as drawn.
 REVERSED_INPUTS = {"AND4x1": "ABCD"}
@@ -60,16 +57,12 @@ class Part:
 
 def parts(rows: int, bits: int, timing: Timing = Timing()) -> list[Part]:
     """The control logic, then the bit slices. The names are those of the data path and of the macro's pins."""
-    def clean(n: Netlist) -> Netlist:
-        n.gates = [replace(g, cell=CLEAN.get(g.cell, g.cell)) for g in n.gates]
-        return n
-
-    n = clean(control(rows, timing))
+    n = control(rows, timing)
     names = {"ce": "ce_in", "we": "we_in"}
     names |= {p: f"addr_in[{p[4:]}]" for p in n.pins if re.fullmatch(r"addr\d+", p)}
     return [Part("ctl_", n, names),
-            *(Part(f"bit{i}_", clean(bit_slice()), {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
-                                                    **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB")}})
+            *(Part(f"bit{i}_", bit_slice(), {"wd": f"wd_in[{i}]", "rd": f"rd_out[{i}]",
+                                             **{p: f"{p}{i}" for p in ("D", "RDL", "RDLB")}})
               for i in range(bits))]
 
 
