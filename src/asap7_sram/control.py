@@ -9,14 +9,19 @@ where FakeRAM makes it unknown.
 One access
   * The address is decoded before the edge. Its latches are transparent while clk is low and no access runs.
   * clk and the latched ce_in pull set_n low. That turns the precharge off and raises SET, which opens the wordline.
-    It also sets a latch, ACT, which keeps both that way. WLEN is ACT with a driver; it opens the read mux.
-  * SENSE rises after the first part of a delay chain. It closes the read mux and then, in a write, opens the
-    write mux. AMPLIFY follows later and starts the sense amplifiers, which set the output latches.
-  * DONE rises a few gates after SENSE, when a write has flipped the cell. It resets ACT, which closes the wordline and
-    the muxes and stops the sense amplifiers. The precharge waits for HOLD, a delayed copy of WLEN.
+    It also sets a latch, ACT, which keeps both that way. WLEN is ACT with a driver.
+  * The read mux of the decoded column is open between accesses too, when both sides are precharged. So the sense lines
+    follow the bitlines from the start, and a short chain is enough.
+  * SENSE rises after the first part of a delay chain that starts at WLEN. It closes the read mux and then, in a
+    write, opens the write mux. AMPLIFY follows later and starts the sense amplifiers, which set the output latches.
+  * DONE rises a few gates after SENSE, when a write has flipped the cell. It resets ACT, which closes the wordline
+    and the write mux and stops the sense amplifiers. The precharge waits for HOLD, a delayed copy of WLEN. When
+    SENSE has fallen, the read mux opens again. The wordline has to be off by then, or the amplifier could write the
+    old word back.
   * DONE also pulls `again` low until clk has fallen, so an access runs once per edge. If clk is still high then, ACT
     falls only after `again`, about 100 ps later. So whether a write has enough time shows with a short pulse of clk.
-The further inputs of the gates in the chain get WLEN, so the chain is ready again soon after WLEN has fallen.
+The further inputs of the gates in the chain get WLEN, so the chain is ready again soon after WLEN has fallen. An
+AND3x2 is faster at that than an AND2x2, too fast for the last gate before SENSE: see the wordline above.
 The clock period has to be long enough for the precharge between two accesses. If it is much too short, DONE
 is still there at the next edge, and that access is skipped.
 
@@ -25,16 +30,16 @@ writes of taller arrays need longer, see `timing`. The start, because the wordli
 is off in the last column, see `_START`. And the drivers, see `_cells`.
 
 Why a delay chain and not a replica bitline: at 16 rows most of the time up to SAE is spent in gates, which
-the chain follows. A replica needs its own column in the array. The chains are chosen for 100 mV or more between the
-sense lines at SAE at TT, SS and FF at 0.7 V, and about 80 mV at SS both with the pessimistic wires of pex and at
-0.63 V. The assumed offset of the amplifier is 30 mV.
+the chain follows. A replica needs its own column in the array. Each chain is the fastest that leaves about 100 mV
+between the sense lines at SAE at TT, SS and FF at 0.7 V, and about 75 mV at SS both with the pessimistic wires of pex
+and at 0.63 V. These two decide in arrays of 64 rows and more. The assumed offset of the amplifier is 30 mV.
 
 clk runs to every register without a buffer. One in front of the data registers would make wd_in need more hold
 than the 50 ps that FakeRAM asks.
 
-The transistors come from the PDK's netlists of the RVT library and are read when needed. With lvt=True the cells that
-drive the nets in CRITICAL come from the LVT library. They have the same layout but for the threshold marker, and the
-design rules let both stand side by side.
+The transistors come from the PDK's netlists of the standard cells and are read when needed. The cells that drive the
+nets in CRITICAL come from the LVT library, or with lvt=False from the RVT library like all others. Both have the same
+layout but for the threshold marker, and the design rules let them stand side by side.
 """
 import re
 from collections import Counter
@@ -47,9 +52,10 @@ from .macro import predecode
 from .verify import lvs
 
 SUFFIX = {"rvt": "_ASAP7_75t_R", "lvt": "_ASAP7_75t_L"}  # of the cells in each library
-# Nets that lie between clk and the wordline or between SAE and rd_out. A faster cell there makes a read faster,
-# while one in the delay chain would only shorten the time that the bitlines get.
-CRITICAL = {"set_n", "set", "act", "actn", "held", "XA", "idle", "busy", "PCHB", "SAE", "q", "qn", "rd", "found",
+# Nets that lie between clk and the wordline or between SENSE and rd_out. A faster cell there makes a read faster, while
+# one before SENSE would only shorten the time that the bitlines get. So would LVT cells at the read mux: they close it
+# earlier at SS and 0.63 V, where that time is scarce, and leak 20 nA
+CRITICAL = {"set_n", "set", "act", "actn", "held", "XA", "idle", "busy", "PCHB", "e", "SAE", "q", "qn", "rd", "found",
             "line"}
 _SUPPLIES = ("VDD", "VSS")
 OUTPUTS = ("Y", "Q", "QN", "H", "GCLK")  # pins of the cells
@@ -223,35 +229,35 @@ def state_net(cell: str, extracted: bool = True) -> str:
 @dataclass(frozen=True)
 class Timing:
     """Cells in series on the delays of an access, by default for 16 rows x 32 columns."""
-    sense: tuple[str, ...] = ("AND2x2",)  # WLEN to SENSE: the bitlines need time
-    amplify: tuple[str, ...] = ("HB1xp67",)  # SENSE to AMPLIFY: the read mux has to be off first
+    sense: tuple[str, ...] = ("BUFx3",)  # WLEN to SENSE: the bitlines need time
+    amplify: tuple[str, ...] = ("AND2x2",) * 2  # SENSE to AMPLIFY: the read mux has to be off first
     write: tuple[str, ...] = ("AND2x2",) * 3  # SENSE to DONE: a write needs time, and so do the output latches
     hold: tuple[str, ...] = ("AND2x2",)  # end of WLEN to HOLD: the wordline has to be off first
 
 
-# What depends on the size of the array, by the most rows, for up to 32, 48, 60 and 72 columns.
-# The gates of Timing.sense and Timing.amplify as digits: 1 is an HB1xp67, 2 an AND2x2 and 3 an AND3x2, which takes
-# 10 ps longer than that at SS
-_CHAINS = {16: ("2 1", "3 22", "3 22", "23 23"), 32: ("2 3", "3 22", "3 22", "23 23"),
-           64: ("3 3", "23 22", "222 22", "223 23"), 128: ("2223 3", "22223 22", "22223 22", "22223 23")}
-_LINKS = {"1": "HB1xp67", "2": "AND2x2", "3": "AND3x2"}
+# What depends on the size of the array, by the most rows, for up to 32, 48, 64 and 72 columns.
+# The gates of Timing.sense and Timing.amplify as digits: 0 is a BUFx3, 1 an HB1xp67, 2 an AND2x2 and 3 an AND3x2, which
+# takes 10 ps longer than that at SS. At 128 rows SENSE ends in gates without WLEN, so that it falls later
+_CHAINS = {16: ("0 22", "2 23", "2 222", "02 203"), 32: ("2 22", "02 23", "3 222", "22 203"),
+           64: ("32 22", "32 23", "222 222", "302 33"), 128: ("3310 22", "3310 23", "32110 13", "33110 13")}
+_LINKS = {"0": "BUFx3", "1": "HB1xp67", "2": "AND2x2", "3": "AND3x2"}
 # The inverter from SET_N to SET, which opens the wordline before ACT does. The fewer rows and the more columns there
 # are, the later is the precharge off compared to that, down to where only ACT may open the wordline
-_START = {8: ("INVx1", "INVx1", "INVx1", None), 16: ("INVx4", "INVx1", "INVx1", None),
+_START = {8: ("INVx1", "INVx1", None, None), 16: ("INVx4", "INVx1", "INVx1", None),
           32: ("INVx4", "INVx2", "INVx2", "INVx1"), 64: ("INVx4", "INVx4", "INVx4", "INVx2"),
           128: ("INVx4", "INVx4", "INVx4", "INVx4")}
 
 
 def _by_size(table: dict[int, tuple], rows: int, cols: int):
-    return next(row for most, row in table.items() if rows <= most)[sum(cols > most for most in (32, 48, 60))]
+    return next(row for most, row in table.items() if rows <= most)[sum(cols > most for most in (32, 48, 64))]
 
 
 def timing(rows: int, cols: int = 72) -> Timing:
     """The shortest delays that an array of this size can do with."""
     sense, amplify = (tuple(_LINKS[k] for k in chain) for chain in _by_size(_CHAINS, rows, cols).split())
     write = ("AND2x2",) * (4 if rows > 64 else 3)
-    # With LVT cells, at FF and 0.77 V, the precharge starts 4 to 14 ps after the last line that has to be off by then
-    hold = "HB3xp67" if rows > 64 else "HB1xp67" if cols > 48 else "AND2x2"
+    # With LVT cells, at FF and 0.77 V, the precharge starts 3 to 13 ps after the last line that has to be off by then
+    hold = "HB3xp67" if rows > 64 else "HB2xp67" if cols > 32 else "HB1xp67" if rows > 16 else "AND2x2"
     return Timing(sense, amplify, write, (hold,))
 
 
@@ -264,18 +270,16 @@ def _decode(n: Netlist, name: str, address: list[tuple[str, str]], cells: dict[i
 
 def _cells(rows: int, cols: int) -> dict[str, str]:
     """The cells whose size depends on the array, by the net that they drive."""
-    cells = {"wlen": "BUFx5", "PCHB": "BUFx12f", "SPCB": "BUFx5", "yp": "AND3x2", "YB": "INVx5", "wp": "NAND2x1",
+    cells = {"wlen": "BUFx5", "PCHB": "BUFx12f", "SPCB": "BUFx5", "yp": "AND2x2", "YB": "INVx5", "wp": "NAND2x1",
              "WY": "INVx8", "saen": "NAND2x1", "SAE": "INVx8", "sensen": "INVx8"}
     if cols > 32:
-        cells |= {"wlen": "BUFx8", "YB": "INVx8"}
+        cells["YB"] = "INVx8"
     if rows > 64 and cols > 48:
         cells["saen"] = "NAND2xp67"  # a slower one, because the wires of the read mux delay it more
-    elif cols > 60:
-        cells["sensen"] = "INVx5"  # it delays SENSE less, and the chain is long enough
     return cells
 
 
-def control(rows: int, timing: Timing = Timing(), lvt: bool = False, cols: int = 32, latched: bool = True) -> Netlist:
+def control(rows: int, timing: Timing = Timing(), lvt: bool = True, cols: int = 32, latched: bool = True) -> Netlist:
     """Everything that exists once per array, up to the lines that run into the array's blocks. With `latched` off
     there is no latch for ce, and `again` also keeps an access from starting that ce asks for after the edge. That
     leaves banks.py time for a gate before ce."""
@@ -355,14 +359,14 @@ def control(rows: int, timing: Timing = Timing(), lvt: bool = False, cols: int =
     n.add(cell["saen"], "saen", "wlen", amplify)
     n.add(cell["SAE"], "SAE", "saen")
     for i, dec in enumerate(_decode(n, "col", address[:col_bits], {2: "AND2x2"})):
-        n.add(cell["yp"], f"yp{i}", dec, "wlen", "sensen")
+        n.add(cell["yp"], f"yp{i}", dec, "sensen")
         n.add(cell["YB"], yb[i], f"yp{i}")
         n.add(cell["wp"], f"wp{i}", dec, "wgate")
         n.add(cell["WY"], wy[i], f"wp{i}")
     return n.with_lvt() if lvt else n
 
 
-def bit_slice(lvt: bool = False, masked: bool = False) -> Netlist:
+def bit_slice(lvt: bool = True, masked: bool = False) -> Netlist:
     """Everything that exists once per bit: the data register, and the latch that keeps what the sense
     amplifier has found while the sense lines are precharged. With `masked` also the register for its own mask bit."""
     n = Netlist("bit_slice", ("clk", "wd", "D", "RDL", "RDLB", "rd", *(("mask", "WM") if masked else ())))
@@ -372,7 +376,7 @@ def bit_slice(lvt: bool = False, masked: bool = False) -> Netlist:
         n.add("DFFHQNx1", "mn", "clk", "mask")
         n.add("INVx1", "WM", "mn")
     n.add("NAND2xp5", "q", "RDLB", "qn")
-    n.add("NAND2xp5", "qn", "RDL", "q")
+    n.add("NAND2xp5" if masked else "NAND2x1", "qn", "RDL", "q")
     n.add("INVx3", "rd", "qn")
     return n.with_lvt() if lvt else n
 

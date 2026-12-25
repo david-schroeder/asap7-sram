@@ -167,7 +167,7 @@ def split(words: int, bits: int) -> tuple[int, int]:
 
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, timing: Timing | None = None,
-          folder: Path | None = None, lvt: bool = False, count: int | None = None, number: int = 1,
+          folder: Path | None = None, lvt: bool = True, count: int | None = None, number: int = 1,
           mask: int | None = None) -> MacroLayout | Assembly:
     """A macro of any size, out of `number` banks of `count` arrays, or without a count as `split` says. If the arrays
     have more bits than asked for, some leave out their farthest one, or all that share the farthest mask bit. `mask`

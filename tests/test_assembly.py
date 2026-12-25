@@ -33,12 +33,12 @@ def eight():
     return build(64, 7, count=8)
 
 
-@pytest.fixture(scope="module", params=["two", "four", "eight", "four with LVT cells"])
+@pytest.fixture(scope="module", params=["two", "four", "eight", "four with RVT cells"])
 def macro(request):
     if request.param == "two":
         return build(64, 4, count=2)
-    if request.param == "four with LVT cells":
-        return build(64, 4, count=4, lvt=True)
+    if request.param == "four with RVT cells":
+        return build(64, 4, count=4, lvt=False)
     return request.getfixturevalue(request.param)
 
 
@@ -203,8 +203,8 @@ def test_swapped_pins_fail_lvs(four, a, b):
 
 
 def test_wrong_threshold_fails_lvs():
-    """One gate of a macro with LVT cells on the critical path is RVT in the netlist, and the other way round."""
-    ly, built, ref = build(64, 2, count=1, lvt=True)
+    """One of the LVT gates on the critical path is RVT in the netlist, and the other way round."""
+    ly, built, ref = build(64, 2, count=1)
     assert lvs.check(ly, built.cell, *ref).match
     logic = built.parts[0]
     for vt, other in (("lvt", "rvt"), ("rvt", "lvt")):

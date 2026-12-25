@@ -16,7 +16,7 @@ from asap7_sram.sim.access import Op
 
 ROWS = (4, 8, 16, 32, 64, 128)
 SIZES = [(rows, cols) for rows in ROWS for cols in (32, 72)]
-CYCLE = {"TT": 320, "SS": 380, "FF": 270}  # ps, the shortest that work, in steps of 5 ps
+CYCLE = {"TT": 285, "SS": 340, "FF": 240}  # ps, the shortest that work, in steps of 5 ps
 
 # Column 3 of the first and of the last row. Only bits 0 and 7 are modelled. The amplifier's offset is against
 # both of ONE's bits, and against none of OTHER's.
@@ -82,7 +82,8 @@ def test_every_address_selects_one_row_and_one_column(rows, cols):
         read = start(n, rows, address, hold=("d0",))
         assert read["SAE"] and not any(read[f"WY{c}"] for c in range(4))
         for v in (start(n, rows, address), start(n, rows, address, we=1, ce=0)):  # it is over, or nothing happened
-            assert not any(v[f"XA{i}"] or v[f"WY{c}"] or not v[f"YB{c}"] for i in range(a) for c in range(4))
+            assert not any(v[f"XA{i}"] or v[f"WY{c}"] for i in range(a) for c in range(4))
+            assert [c for c in range(4) if not v[f"YB{c}"]] == [col]  # open for the next access
             assert v["SAE"] == v["PCHB"] == v["SPCB"] == 0
 
 
@@ -121,11 +122,11 @@ def test_every_net_has_one_driver(rows, cols):
 
 @needs_pdk
 @pytest.mark.parametrize("part,wanted", [
-    ("control", {"set_n", "set", "act", "actn", "idle", "busy", "PCHB", "SAE", "XA0", "XA1", "XA2", "XA3"}),
+    ("control", {"set_n", "set", "act", "actn", "idle", "busy", "PCHB", "e0", "e1", "SAE", "XA0", "XA1", "XA2", "XA3"}),
     ("bit_slice", {"q", "qn", "rd"})])
 def test_lvt_cells_are_on_the_critical_path_only(part, wanted):
-    """Whatever clk goes through on its way to the wordline, and the way from SAE to the output, but no gate of the
-    delay chain. The transistors stay the same but for their threshold."""
+    """Whatever clk goes through on its way to the wordline, and the chain from SENSE on to the output, but no gate of
+    the chain before SENSE. The transistors stay the same but for their threshold."""
     rvt, n = (control.bit_slice(lvt) if part == "bit_slice" else control.control(16, lvt=lvt)
               for lvt in (False, True))
     assert {next(net for p, net in g.nets.items() if p in control.OUTPUTS)
@@ -163,7 +164,7 @@ def test_extracted_cells_have_a_likely_capacitance(vt):
 @pytest.mark.parametrize("rows", ROWS)
 def test_no_cell_breaks_a_design_rule(rows):
     netlists = [control.control(rows, control.timing(rows, cols), cols=cols, latched=latched)
-                for cols in (32, 48, 60, 72) for latched in (True, False)]
+                for cols in (32, 48, 64, 72) for latched in (True, False)]
     netlists += [control.bit_slice(), control.bit_slice(masked=True), *map(control.mask_slice, (2, 9, 18))]
     assert not SDT_PAST_ACTIVE & {c for n in netlists for c in n.cells()}
 
@@ -185,11 +186,11 @@ def run(jobs: dict) -> dict:
         return dict(zip(jobs, pool.map(lambda job: job(), jobs.values())))
 
 
-def with_cell(net: str, cell: str, timing: Timing = Timing()) -> control.Netlist:
-    """The control logic with another cell driving `net`."""
-    n = control.control(16, timing)
-    n.gates = [replace(g, cell=cell) if g.nets.get("Y") == net else g for g in n.gates]
-    assert n.cells() != control.control(16).cells()
+def with_cell(net: str, cell: str, **nets: str) -> control.Netlist:
+    """The control logic with another cell driving `net`, or with other nets at its pins."""
+    n = control.control(16)
+    n.gates = [replace(g, cell=cell, nets={**g.nets, **nets}) if g.nets.get("Y") == net else g for g in n.gates]
+    assert n.gates != control.control(16).gates
     return n
 
 
@@ -231,12 +232,20 @@ def variants():
         "good": short(),
         "slow clock": short(600, "SS", flip=True),
         "low supply": short(650, "SS", vdd=0.63),
-        "chain too short": short(timing=Timing(sense=())),
+        "RVT": short(600, "SS", lvt=False),
+        "high supply": short(corner="FF", vdd=0.77),
+        # The address stays, so the read mux that opens after the access is the same one
+        "high supply, steady address": short(corner="FF", vdd=0.77, hold=340.0),
+        "chain too short": short(650, "SS", vdd=0.63, timing=Timing(sense=())),
         "no delay before SAE": short(timing=Timing(amplify=())),
         "write mux late": short(600, "SS", logic=with_late_write(4)),
         "write mux too late": short(600, "SS", logic=with_late_write(8)),
         "no delay before the precharge": short(logic=without_hold()),
         "weak precharge driver": short(logic=with_cell("PCHB", "BUFx2")),
+        # DONE opens the read mux, before ACT has closed the wordline
+        "read mux opens too early": short(logic=with_cell("sensen", "NAND2x2", B="donen")),
+        "shortest cycle": short(CYCLE["TT"]),
+        "sense lines without precharge": short(CYCLE["TT"], logic=with_cell("SPCB", "BUFx5", A="VDD")),
         "late inputs": short(setup=-20.0),
         "64 rows": short(600, "SS", 64, Timing()),
         "pessimistic wires": short(600, "SS", level="high"),
@@ -261,7 +270,7 @@ each = pytest.mark.parametrize("corner", CYCLE)
 
 
 def comfortable(r: access.Result, split: float = 100) -> bool:
-    return r.ok and min(c.split for c in r.cycles if c.split is not None) > split and min(r.margins.values()) > 5
+    return r.ok and min(c.split for c in r.cycles if c.split is not None) > split and min(r.margins.values()) > 0
 
 
 @needs_sim
@@ -272,7 +281,26 @@ def test_accesses(accesses, corner):
     assert comfortable(r), r
     # Reads and writes show the old word, as in FakeRAM. With ce low the output stays.
     assert [c.output for c in r.cycles] == [OTHER, ONE, ONE, ONE, OTHER, OTHER, ONE]
-    assert all(c.delay is None or c.delay < 360 for c in r.cycles)
+    assert all(c.delay is None or c.delay < 260 for c in r.cycles)
+
+
+@needs_sim
+@needs_pdk
+@each
+def test_nothing_is_left_of_the_last_access(accesses, corner):
+    """The read mux is open between accesses, so bitlines and sense lines are precharged together. In the shortest
+    cycle both are equal again before the next wordline opens: after a write, for a read of the opposite value, and
+    after a read, before and after a cycle without an access."""
+    assert max(c.residue for c in accesses[corner].cycles if c.residue is not None) < 20
+
+
+@needs_sim
+@needs_pdk
+def test_the_sense_lines_need_their_own_precharge(variants):
+    """What the read mux lets through from the bitlines is not enough in the shortest cycle."""
+    good, bad = (max(c.residue for c in variants[case].cycles)
+                 for case in ("shortest cycle", "sense lines without precharge"))
+    assert variants["shortest cycle"].ok and not variants["sense lines without precharge"].ok and good < 20 < 100 < bad
 
 
 @needs_sim
@@ -284,17 +312,17 @@ def test_a_shorter_cycle_is_worse(too_fast, corner):
 
 @needs_sim
 @needs_pdk
-@pytest.mark.parametrize("case", ["low supply", "pessimistic wires"])
+@pytest.mark.parametrize("case", ["low supply", "pessimistic wires", "high supply", "high supply, steady address"])
 def test_worst_cases(variants, case):
-    """Both at SS: 10 % less supply than nominal, and the high level of all wires and contacts. The amplifier's offset
-    is 30 mV."""
-    assert comfortable(variants[case], 80), variants[case]
+    """At SS 10 % less supply than nominal, and the high level of all wires and contacts, where the signal is smallest.
+    At FF 10 % more, where the control lines follow each other most closely. The amplifier's offset is 30 mV."""
+    assert comfortable(variants[case], 75), variants[case]
 
 
 @needs_sim
 @needs_pdk
-@pytest.mark.parametrize("case", ["good", "slow clock", "write mux late", "short clock pulse", "clock pulse of 45 ps",
-                                  "long clock pulse"])
+@pytest.mark.parametrize("case", ["good", "RVT", "slow clock", "write mux late", "short clock pulse",
+                                  "clock pulse of 45 ps", "long clock pulse"])
 def test_short_sequence(variants, case):
     assert variants[case].ok, variants[case]
 
@@ -303,8 +331,8 @@ def test_short_sequence(variants, case):
 @needs_pdk
 def test_a_short_chain_reads_wrong(variants):
     r = variants["chain too short"]
-    assert not r.ok and r.kept and all(c.split < 30 for c in r.cycles)
-    assert [c.output == ONE for c in r.cycles[1:]] == [False, False]
+    assert not r.ok and r.kept and min(c.split for c in r.cycles) < 40
+    assert r.cycles[1].output == ONE | OTHER  # wrong in the bit where the amplifier's offset is against the signal
 
 
 @needs_sim
@@ -320,6 +348,7 @@ def test_a_late_write_mux_does_not_write(variants):
     ("no delay before SAE", "read mux off before sense amplifier on"),
     ("no delay before the precharge", "wordline off before precharge on"),
     ("weak precharge driver", "precharge off before wordline on"),
+    ("read mux opens too early", "wordline off before read mux on again"),
 ])
 def test_each_ordering_rule_can_fail(variants, case, rule):
     assert not variants[case].ok and variants[case].margins[rule] < 0 < variants["good"].margins[rule]

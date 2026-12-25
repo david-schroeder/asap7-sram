@@ -16,9 +16,10 @@ pytestmark = [needs_sim, needs_pdk]
 
 COLS = 72
 WIRES = {64: LENGTHS_64, 128: LENGTHS_128}
-CASES = {"SS": {}, "FF": {}, "FF, LVT": {"lvt": True}, "SS, pessimistic wires": {"level": "high"},
-         "SS, LVT, pessimistic wires": {"level": "high", "lvt": True},
-         "SS, low supply": {"vdd": 0.63}, "FF, LVT, high supply": {"vdd": 0.77, "lvt": True}}
+CASES = {"SS": {}, "FF": {}, "FF, RVT": {"lvt": False}, "SS, pessimistic wires": {"level": "high"},
+         "SS, RVT, pessimistic wires": {"level": "high", "lvt": False}, "SS, low supply": {"vdd": 0.63},
+         "FF, high supply": {"vdd": 0.77}, "FF, high supply, steady address": {"vdd": 0.77, "hold": 600.0},
+         "FF, RVT, high supply, steady address": {"vdd": 0.77, "hold": 600.0, "lvt": False}}
 
 
 def job(rows: int, corner: str, **more) -> access.Result:
@@ -45,7 +46,11 @@ def runs():
     jobs["one closer"] = 64, "SS", {"logic": with_one_closer(), "wires": {**LENGTHS_64, "closed0": 12.2}}
     jobs["timing of 64 rows"] = 128, "SS", {"logic": control.control(128, control.timing(64, COLS), cols=COLS)}
     two_gates = replace(control.timing(128, COLS), write=("AND2x2",) * 2)
-    jobs["short write"] = 128, "SS", {"logic": control.control(128, two_gates, True, COLS), "lvt": True}
+    jobs["short write"] = 128, "SS", {"logic": control.control(128, two_gates, cols=COLS)}
+    # Every gate before SENSE gets WLEN, and so SENSE falls right after it
+    fast_end = replace(control.timing(128, COLS), sense=("AND3x2",) * 5)
+    jobs["SENSE falls early"] = 128, "FF", {"logic": control.control(128, fast_end, cols=COLS),
+                                            **CASES["FF, high supply, steady address"]}
     jobs["timing of the smallest macro"] = 64, "SS", {"logic": control.control(64, Timing(), cols=COLS)}
     with ThreadPoolExecutor(5) as pool:
         return dict(zip(jobs, pool.map(lambda j: job(j[0], j[1], **j[2]), jobs.values())))
@@ -59,10 +64,17 @@ def split(r: access.Result) -> float:
 @pytest.mark.parametrize("rows", WIRES)
 def test_accesses(runs, rows, case):
     """At SS the bitlines are slowest, and at FF the margins between the control lines are smallest: with a high supply
-    the read mux is off just 2 ps before the sense amplifier starts."""
+    the read mux is off just 1 ps before the sense amplifier starts. If the address stays, the read mux that opens
+    after the access is the one that was open before, which takes the least time."""
     r = runs[rows, case]
-    assert r.ok and split(r) > (75 if "wires" in case or "supply" in case else 95), r
-    assert min(r.margins.values()) > (0 if "high supply" in case else 2), r
+    assert r.ok and split(r) > (70 if "wires" in case or "supply" in case else 95), r
+    assert min(r.margins.values()) > 0, r
+
+
+def test_sense_has_to_fall_late_with_128_rows(runs):
+    """Otherwise the read mux connects the sense amplifier to the bitlines while the wordline is still on."""
+    rule = "wordline off before read mux on again"
+    assert runs["SENSE falls early"].margins[rule] < 0 < runs[128, "FF, high supply, steady address"].margins[rule]
 
 
 @pytest.mark.parametrize("rows", WIRES)
@@ -79,7 +91,7 @@ def test_more_rows_need_longer_to_write(runs):
 
 @pytest.mark.parametrize("rows", WIRES)
 def test_lvt_cells_make_a_read_faster(runs, rows):
-    assert runs[rows, "FF, LVT"].cycles[1].delay < runs[rows, "FF"].cycles[1].delay - 10
+    assert runs[rows, "FF"].cycles[1].delay < runs[rows, "FF, RVT"].cycles[1].delay - 10
 
 
 @pytest.mark.parametrize("case,most", [("timing of 64 rows", 70), ("timing of the smallest macro", 40)])

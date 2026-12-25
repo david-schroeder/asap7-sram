@@ -72,6 +72,18 @@ def test_every_net_has_one_driver(bank):
     assert lines == ({f"line{k}" for k in range(bank.index)} if bank.last else {f"line{bank.index}"})
 
 
+@needs_pdk
+@pytest.mark.parametrize("bank", BANKS, ids=str)
+def test_the_cells_of_a_bit_fit_into_two_rows(bank):
+    """Besides the data register, which has a row of its own. The last of four banks has the most: there the wider gate
+    of the other banks is one gate pitch too much."""
+    n, room = banks.bit_slice(bank), 2 * 20 * tech.CPP
+    wide = replace(n, gates=[replace(g, cell="NAND2x1") if g.nets.get("Y") == "qn" else g for g in n.gates])
+    register = control.widths()["DFFHQNx1"]
+    assert n.width() - register <= room
+    assert (wide.width() - register > room) == (bank == Bank(3, 4))
+
+
 @pytest.mark.parametrize("words,bits,number,count", [(256, 36, 1, 2), (264, 8, 2, 1), (512, 18, 2, 1), (512, 32, 2, 2),
                                                      (1024, 8, 4, 1), (1024, 32, 4, 2), (512, 37, 1, 4),
                                                      (512, 72, 1, 4), (1028, 8, 4, 1), (2048, 32, 4, 2)])
@@ -112,12 +124,12 @@ def shared():
     return build(128, 4, number=2, count=2, mask=4)
 
 
-@pytest.fixture(scope="module", params=["four", "masked", "shared", "two", "two of one array, with LVT cells"])
+@pytest.fixture(scope="module", params=["four", "masked", "shared", "two", "two of one array, with RVT cells"])
 def macro(request):
     if request.param == "two":
         return build(128, 4, number=2, count=2)
     if request.param.startswith("two of one"):
-        return build(128, 3, number=2, count=1, lvt=True)
+        return build(128, 3, number=2, count=1, lvt=False)
     return request.getfixturevalue(request.param)
 
 
@@ -307,9 +319,9 @@ def without_gate(bank: Bank, net: str, instead: str) -> control.Netlist:
     return n
 
 
-def without_held() -> control.Netlist:
+def without_held(lvt: bool) -> control.Netlist:
     """The control logic of 128 rows where only ACT itself closes its loop."""
-    n = banks.control_logic(128, Bank(0, 4), control.timing(128, 64), cols=64)
+    n = banks.control_logic(128, Bank(0, 4), control.timing(128, 64), lvt, 64)
     n.gates = [replace(g, nets={p: "act" if x == "held" else x for p, x in g.nets.items()}) for g in n.gates
                if g.nets.get("Y") != "held"]
     return n
@@ -336,13 +348,14 @@ def accesses():
 
     clocked = {k: without_gate(Bank(k, 2), "bank_clk", "late_clk") for k in (0, 1)}
     return run({"TT": job("TT", 420, 1, ()), "SS": job("SS", 560, 1, ()), "FF": job("FF", 360, 1, ()),
-                "4 banks": job("TT", 450, 3, (1, 2)), "own mask": write(1, 8), "shared mask": write(2, 16),
+                "SS, RVT": job("SS", 560, 1, (), lvt=False), "4 banks": job("TT", 450, 3, (1, 2)),
+                "own mask": write(1, 8), "shared mask": write(2, 16),
                 "register always clocked": job("TT", 420, 1, (), logic=clocked)})
 
 
 @needs_pdk
 @needs_sim
-@pytest.mark.parametrize("case", ["TT", "SS", "FF", "4 banks"])
+@pytest.mark.parametrize("case", ["TT", "SS", "FF", "SS, RVT", "4 banks"])
 def test_reads_come_from_the_bank_that_was_addressed(accesses, case):
     """The output keeps its value while ce is low, and a write shows the old word."""
     r = accesses[case]
@@ -377,12 +390,16 @@ def selections():
         return lambda: sim.select(corner, bank, cycle=560 if corner == "SS" else 420,
                                   **{"pitch": 17.7 if bank else 10.75, "wires": LENGTHS_64, **more})
 
-    tall = {"hold": 40.0, "rows": 128, "pitch": 17.7, "wires": LENGTHS_128}
+    def tall(lvt, hold, logic=None):
+        return job("SS", 0, hold=hold, rows=128, pitch=17.7, wires=LENGTHS_128, lvt=lvt, logic=logic)
+
     return run({**{(c, k): job(c, k) for c in ("TT", "SS", "FF") for k in (0, 3)},
                 "late": job("TT", 3, setup=10.0), "short": job("SS", 0, hold=10.0),
                 "shorter": job("SS", 0, hold=40.0),
                 "register without delay": job("SS", 0, hold=40.0, logic=without_gate(Bank(0, 4), "picked", "pick")),
-                "128 rows": job("SS", 0, **tall), "128 rows without held": job("SS", 0, logic=without_held(), **tall)})
+                "128 rows": tall(True, 30.0), "128 rows without held": tall(True, 30.0, without_held(True)),
+                "128 rows, RVT": tall(False, 40.0),
+                "128 rows, RVT, without held": tall(False, 40.0, without_held(False))})
 
 
 @needs_pdk
@@ -397,7 +414,8 @@ def test_the_bank_is_picked_in_time(selections, corner, bank):
 @needs_pdk
 @needs_sim
 @pytest.mark.parametrize("case,good", [("late", ("TT", 3)), ("short", ("SS", 0)), ("register without delay", "shorter"),
-                                       ("128 rows without held", "128 rows")])
+                                       ("128 rows without held", "128 rows"),
+                                       ("128 rows, RVT, without held", "128 rows, RVT")])
 def test_picking_the_bank_can_fail(selections, case, good):
     """The delay before the register and the gate that closes the loop of ACT both save 10 ps of hold time."""
     assert selections[good].ok

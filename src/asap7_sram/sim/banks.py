@@ -134,7 +134,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
              bits: tuple[int, ...] | None = None, full: tuple[int, ...] | None = None, timing: Timing | None = None,
              vdd: float = 0.7, memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, level: str = "nominal", wires: dict[str, float] = LENGTHS, pitch: float = 5.6,
-             lvt: bool = False, logic: dict[int, control.Netlist] | None = None, mask: int | None = None,
+             lvt: bool = True, logic: dict[int, control.Netlist] | None = None, mask: int | None = None,
              high: float = 0.5) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Their addresses are those of the macro. As in access.simulate only
     the first and the last row of a bank can be addressed. `pitch` is the width of an array in um, `logic` replaces
@@ -233,7 +233,7 @@ class Selected:
 def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, cols: int = 64, halves: int = 2,
            pitch: float = 10.75, setup: float = SETUP, hold: float = HOLD, cycle: float = 420.0, vdd: float = 0.7,
            level: str = "nominal",
-           wires: dict[str, float] = LENGTHS, lvt: bool = False, logic: control.Netlist | None = None) -> Selected:
+           wires: dict[str, float] = LENGTHS, lvt: bool = True, logic: control.Netlist | None = None) -> Selected:
     """Only the control logic of one array, with the wires from the pins and the other arrays as loads on them. In turn
     `bank` is addressed, no bank at all, and another bank whose number differs in one bit. This finds the setup and
     hold time of ce and the upper address bits much faster than whole accesses."""

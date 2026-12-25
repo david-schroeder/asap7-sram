@@ -94,7 +94,7 @@ class MacroLayout:
 
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing | None = None,
-          name: str | None = None, folder: Path | None = None, lvt: bool = False, seat: Seat | None = None,
+          name: str | None = None, folder: Path | None = None, lvt: bool = True, seat: Seat | None = None,
           bottom_rows: int = 1, mask: int | None = None, bank: Bank | None = None) -> MacroLayout:
     """One array with rows * 4 words of cols / 4 bits: a macro, or with a `seat` a part of a larger one. `folder` keeps
     the files of OpenROAD, `lvt` puts LVT cells on the critical path, `bottom_rows` is the least number of cell

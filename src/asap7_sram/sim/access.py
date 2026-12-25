@@ -67,7 +67,7 @@ class Cycle:
     expected: int | None  # None if nothing has been read yet
     delay: float | None  # ps from the clock edge to the last output that changes
     split: float | None  # mV on the sense lines when SAE is at half the supply, worst bit; negative is wrong
-    residue: float | None  # mV between two bitlines of a pair when the wordline opens, worst pair
+    residue: float | None  # mV between two bitlines or the two sense lines when the wordline opens, worst pair
 
     @property
     def ok(self) -> bool:
@@ -94,6 +94,7 @@ RULES = {
     "precharge off before wordline on": ("PCHB", "WL"),
     "read mux off before sense amplifier on": ("YB", "SAE"),
     "read mux off before write mux on": ("YB", "WY"),
+    "wordline off before read mux on again": ("WL", "YB again"),
     "wordline off before precharge on": ("WL", "PCHB"),
     "write mux off before precharge on": ("WY", "PCHB"),
     "sense amplifier off before sense precharge on": ("SAE", "SPCB"),
@@ -395,7 +396,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
-             wires: dict[str, float] = LENGTHS, lvt: bool = False, mask: int | None = None) -> Result:
+             wires: dict[str, float] = LENGTHS, lvt: bool = True, mask: int | None = None) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
     `memory` is what they hold at the start, by address; `logic` replaces the control logic, and `lvt` puts LVT cells
     on the critical path of the bit slices and of the control logic, if that is not replaced. `level` picks the
@@ -447,6 +448,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
                  [n for n in nodes if n.startswith(line)])
         low = line in ("PCHB", "SPCB", "YB")
         spans[line] = w.active(names, vdd - THRESHOLD if low else THRESHOLD, not low)
+    spans["YB"], spans["YB again"] = _around(spans["YB"], [a for a, _ in spans["WL"]])
 
     cycles, last, written_in_time = [], None, float("inf")
     for i, op in enumerate(ops):
@@ -467,13 +469,22 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
     glitch = max([0.0, *(max(w.v[f"wl{r}_0"]) for r in others)])
     writes = [op for op in accesses if op.we]
     for line, which, values in (("WL", accesses, real), ("YB", accesses, range(MUX)), ("WY", writes, range(MUX))):
-        for (a, b), op in zip(spans[line], which):  # while the addressed one is on
+        for (a, b), (opened, _), op in zip(spans[line], spans["WL" if line != "WY" else line], which):
+            a = max(a, opened)  # while the addressed one is on
             for v in values:
                 if v != (op.addr // MUX if line == "WL" else op.addr % MUX):
                     node = f"wl{v}_{near}" if line == "WL" else f"{line}{v}_{near}"
                     span = w.v[node][w.index(a):w.index(b) + 1]
                     glitch = max(glitch, vdd - min(span) if line == "YB" else max(span))
     return Result(cycles, margins, kept, glitch)
+
+
+def _around(spans: list[tuple[float, float]], times: list[float]) -> tuple[list, list]:
+    """The read mux is open between accesses too. Of its spans, those with one of the times in them, so when a wordline
+    opens, and the next one after each of these."""
+    during = [s for t in times for s in spans if s[0] <= t < s[1]]
+    never = float("inf"), float("inf")
+    return during, [next((s for s in spans if s[0] >= stop), never) for _, stop in during]
 
 
 def _margin(spans, first: str, second: str, accesses: list[Op]) -> float:
@@ -524,6 +535,7 @@ def _cycle(w: _Waves, op: Op, edge: float, cycle: float, bits, spans, vdd: float
         if opened is not None:
             residue = max(1000 * abs(w.at(f"BL{b}_{c}_{i}", opened) - w.at(f"BLB{b}_{c}_{i}", opened))
                           for b in bits for c in range(MUX) for i in (0, 4))
+            residue = max(residue, *(1000 * abs(w.at(f"rdl{b}", opened) - w.at(f"rdlb{b}", opened)) for b in bits))
     return Cycle(op, output, expected, max(changes, default=None), split, residue)
 
 
