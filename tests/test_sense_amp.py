@@ -51,9 +51,9 @@ def test_symmetry_check_notices_a_difference(one_bit):
 
 
 @pytest.mark.parametrize("layer,rects", [
-    ("v2", [(90, 279, 108, 297)]),
+    ("v2", [(99, 279, 117, 297)]),
     ("v1", [(153, 351, 171, 369), (153, 495, 171, 513)]),
-    ("v2", [(126, 153, 144, 171)]),
+    ("v2", [(135, 153, 153, 171)]),
     ("gcut", [(108, 369, 162, 387), (108, 477, 162, 495)]),
     ("lig", [(54, -8, 92, 8), (54, 856, 92, 872)]),
     ("active", [(310, -41, 340, 41), (310, 823, 340, 905)]),
@@ -63,6 +63,15 @@ def test_symmetry_check_notices_a_difference(one_bit):
 def test_damage_fails_lvs(one_bit, layer, rects):
     assert matches(*without(*one_bit, layer))
     assert not matches(*without(*one_bit, layer, *rects))
+
+
+@pytest.mark.parametrize("net", SenseAmp.WIDE)
+def test_control_lines_join_the_halves(one_bit, net):
+    """The gates run through the whole block too, so they are cut in the middle first."""
+    x = SenseAmp.M3[net][0]
+    cut = without(*one_bit, "gate", (70, 478, 92, 490), (178, 478, 200, 490))
+    assert matches(*without(*cut, "v2"))
+    assert not matches(*without(*cut, "v2", (x - 18, BIT - 45, x + 18, BIT + 45)))
 
 
 @needs_klayout

@@ -2,8 +2,11 @@
 
 All three are built the same way. Every transistor sits in one strip of three fins on the VDD track in
 the middle of the column. Control lines run along y on M1, and each column reaches its line through a
-horizontal LIG bar near its lower edge, which also joins the column's gates. M2 is full of bitlines and
-supplies, so nothing else gets from M1 to M3 except where a bitline steps aside.
+horizontal LIG bar near its lower edge, which also joins the column's gates.
+
+The precharge block moves all bitlines 18 nm towards VSS, and they stay there up to the read mux. That frees
+the two M2 tracks next to VDD in every column, the only way from M1 up to M3. Every control line uses them for a
+wide M3 line in parallel, with a seventh of its resistance or less. The two are joined once per bit and at both ends.
 
 BL and BLB have the same number of contacts, the same diffusion and nearly the same metal in each block.
 """
@@ -11,12 +14,13 @@ import klayout.db as kdb
 
 from .. import circuits, tech
 from ..geom import Canvas
-from .periphery import BIT, MUX, READ_TRACKS, WRITE_TRACKS, Block
+from .periphery import BIT, BL_ENTRY, BL_TRACKS, MUX, READ_TRACKS, WRITE_TRACKS, Block
 
 PITCH = 8 * tech.FIN_PITCH
 ENDS = 135  # height of the end zones, which hold the taps
 STRIP = (67.5, 148.5)
 TAP = 67.5  # distance of the tap contacts from the first and last column
+FREE = 72  # M2, y of the free track on the BL side of a column
 _MAX_COLUMNS = 256  # keeps the middle column within 30 um of a tap (ACTIVE.LUP.1)
 
 
@@ -52,6 +56,9 @@ class _BitlineBlock(Block):
     SIDE = "column"
     PMOS: bool
     LINES: dict[str, float]  # control line -> x on M1; column i uses line i % len(LINES)
+    STRAPS: dict[str, tuple[float, int]]  # control line -> x on M3, and the column of each bit where they join
+    STRAP_WIDTH = 36
+    ENTRY = BL_TRACKS  # y of the bitlines at the left edge
     GATES: tuple[tuple[float, ...], ...]  # x of the gates over each active strip
     CUT = True  # whether every column has gates of its own
     TAPS: tuple[float, ...]
@@ -107,19 +114,37 @@ class _BitlineBlock(Block):
         for col in cols:
             col.rect("m2", 0, 99, D, 117)
             c.label("m2", 20, col.y(108), "VDD")
-            for net, y in (("BL", 54), ("BLB", 162)):
+            for net, y in cls.ENTRY.items():
                 c.label("m2", 5, col.y(y), f"{net}{col.index}")
+        cls._straps(c, cols)
         return c, cols
+
+    @classmethod
+    def _straps(cls, c: Canvas, cols: list[_Column]) -> None:
+        """The M3 lines, and their joints to M1."""
+        top = PITCH * len(cols)
+        for k, (net, (x, column)) in enumerate(cls.STRAPS.items()):
+            m1, x0, x1 = cls.LINES[net], x - cls.STRAP_WIDTH / 2, x + cls.STRAP_WIDTH / 2
+            c.rect("m3", x0, -ENDS, x1, top + ENDS)
+            ends = [y for d in ((72,) if k % 2 else (36, 108)) for y in (-d, top + d)]  # two lines share the tracks
+            for y in (*ends, *(col.y(FREE) for col in cols[column::MUX])):
+                c.square("v1", m1, y, 18)
+                c.rect("m2", min(m1 - 9, x0) - 5, y - 9, max(m1 + 9, x1) + 5, y + 9)
+                c.rect("v2", x0, y - 9, x1, y + 9)
 
 
 class Precharge(_BitlineBlock):
-    """One strip per column: VDD | BL | BLB | VDD. The gates run through all columns."""
+    """One strip per column: VDD | BL | BLB | VDD. The gates run through all columns. The bitlines move to
+    BL_TRACKS right behind the left edge."""
 
     NAME = "precharge"
     CIRCUIT = circuits.PRECHARGE
     DEPTH = 324
     PMOS = True
     LINES = {"PCHB": 72}
+    STRAPS = {"PCHB": (99, 0)}
+    STRAP_WIDTH = 72  # the line with the largest load, and the wordline has to wait for it
+    ENTRY = BL_ENTRY
     GATES = ((135, 189, 243),)
     CUT = False
     TAPS = SUPPLY = (108, 270)
@@ -138,28 +163,32 @@ class Precharge(_BitlineBlock):
                 col.contact(x)
                 col.square("v0", x, 108)
                 col.square("v1", x, 108)
-            for x, y, upper in ((162, 54, False), (216, 162, True)):
+            for x, upper in ((162, False), (216, True)):
+                def bl(layer, x0, y0, x1, y1):
+                    col.rect(layer, x0, PITCH - y0 if upper else y0, x1, PITCH - y1 if upper else y1)
                 col.bitline(x, upper)
-                col.rect("m1", x - 9, y - 14, x + 9, y + 14)
-                col.square("v1", x, y)
-                col.rect("m2", 0, y - 9, cls.DEPTH, y + 9)
+                bl("m1", x - 9, 22, x + 9, 68)
+                bl("v1", x - 9, 27, x + 9, 45)
+                bl("m2", 0, 45, 30, 63)
+                bl("m2", 12, 27, 30, 63)
+                bl("m2", 12, 27, cls.DEPTH, 45)
         return c.cell
 
 
 class WriteMux(_BitlineBlock):
     """Two strips per column, WDL | BL | WDL and WDLB | BLB | WDLB, so each bitline has one contact
-    between two gates. The write lines run along the bit on M1. To let them up to M3 and M4, all
-    bitlines move 18 nm towards VSS inside the block, which frees the tracks next to VDD."""
+    between two gates. The write lines run along the bit on M1, and go up to M3 and M4 on the free tracks."""
 
     NAME = "write_mux"
     CIRCUIT = circuits.WRITE_MUX
     DEPTH = 486
     PMOS = False
     LINES = {"WY0": 36, "WY1": 72, "WY2": 252, "WY3": 288}
+    STRAPS = {"WY0": (36, 0), "WY1": (90, 3), "WY2": (261, 3), "WY3": (315, 0)}
     GATES = ((135, 189), (351, 405))
     WRITE = {"WDL": (108, 216), "WDLB": (324, 432)}  # x of the M1 lines
     TAPS = (108, 216, 324, 432)
-    LANDING = {"WDL": 216, "WDLB": 324}  # x of the V3
+    LANDING = {"WDL": 216, "WDLB": 432}  # x of the V3
 
     @classmethod
     def nets(cls, i: int) -> dict[str, str]:
@@ -182,11 +211,7 @@ class WriteMux(_BitlineBlock):
                 col.bitline(x, upper)
                 bl("m1", x - 9, 22, x + 9, 68)
                 bl("v1", x - 9, 27, x + 9, 45)
-                bl("m2", 0, 45, 30, 63)
-                bl("m2", 12, 27, 30, 63)
-                bl("m2", 12, 27, D - 12, 45)
-                bl("m2", D - 30, 27, D - 12, 63)
-                bl("m2", D - 30, 45, D, 63)
+                bl("m2", 0, 27, D, 45)
             for a, b in cls.WRITE.values():
                 for x in (a, b):
                     col.contact(x)
@@ -222,6 +247,7 @@ class ReadMux(_BitlineBlock):
     DEPTH = 378
     PMOS = True
     LINES = {"YB0": 36, "YB1": 72, "YB2": 198, "YB3": 234}
+    STRAPS = {"YB0": (36, 0), "YB1": (90, 3), "YB2": (198, 3), "YB3": (252, 0)}  # RDL and RDLB are in the way in 1 and 2
     GATES = ((135,), (297,))
     READ = {"RDL": 162, "RDLB": 324}  # x of the M1 lines
     TAPS = (324,)
@@ -243,8 +269,8 @@ class ReadMux(_BitlineBlock):
             col.square("v1", cls.SUPPLY, 108)
             # BLB's M1 is just long enough to count as a side, not a tip, for the control line next to it.
             # BL's V0 sits higher than its V1 to stay clear of the V0 on the control lines.
-            for x, y, upper, v0, m1, end in ((108, 54, False, 81, (16, 200), 122),
-                                             (270, 162, True, 162, (141, 178), 279)):
+            for x, y, upper, v0, m1, end in ((108, BL_TRACKS["BL"], False, 81, (16, 200), 133),
+                                             (270, BL_TRACKS["BLB"], True, 162, (153, 194), 279)):
                 col.bitline(x, upper, v0)
                 col.rect("m1", x - 9, m1[0], x + 9, m1[1])
                 col.square("v1", x, y)

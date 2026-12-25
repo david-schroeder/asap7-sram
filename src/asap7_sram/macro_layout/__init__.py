@@ -62,6 +62,8 @@ class MacroLayout:
 def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing = Timing(),
           name: str | None = None, folder: Path | None = None) -> MacroLayout:
     """Macro with rows * 4 words of cols / 4 bits. `folder` keeps the files of OpenROAD."""
+    if rows > 64:
+        raise ValueError("macros have up to 64 rows: with more, XA enters on M4, which logic.lines does not look at")
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
             return build(layout, bitcell, rows, cols, timing, name, Path(tmp))

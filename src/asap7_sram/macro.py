@@ -8,7 +8,7 @@ import klayout.db as kdb
 
 from . import tech
 from .array import array
-from .cells import Bitcell, load_block, periphery
+from .cells import Bitcell, load_block, periphery, wl_driver
 from .cells.bitcell import reference_devices
 from .circuits import MUX
 from .geom import Canvas, dbu
@@ -18,20 +18,26 @@ _METALS = ("m1", "m2", "m3", "m4")
 
 
 def predecode(rows: int) -> tuple[int, int]:
-    """How many XA and XB lines select one of `rows` rows."""
+    """How many XA and XB lines select one of `rows` rows. Only XA carries the timing, so it gets few lines."""
     bits = rows.bit_length() - 1
-    if rows != 1 << bits or not 4 <= rows <= 64:
-        raise ValueError("rows must be a power of two from 4 to 64")
-    return 1 << (bits + 1) // 2, 1 << bits // 2
+    if rows != 1 << bits or not 4 <= rows <= 128:
+        raise ValueError("rows must be a power of two from 4 to 128")
+    a = min(8, 1 << (bits + 1) // 2)
+    return a, rows // a
 
 
-def datapath(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int) -> kdb.Cell:
+def column_blocks(masked: bool = False) -> tuple[str, ...]:
+    """COLUMN_BLOCKS, or with the write driver that has a write mask."""
+    return (*COLUMN_BLOCKS[:-1], "masked_write_driver") if masked else COLUMN_BLOCKS
+
+
+def datapath(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, masked: bool = False) -> kdb.Cell:
     """Everything from the predecoded address and the control lines to the sense lines. It has rows * MUX
-    words of cols / MUX bits."""
+    words of cols / MUX bits. With `masked`, WM of a bit has to be high to write it."""
     if cols < MUX or cols % MUX:
         raise ValueError(f"columns must be a multiple of {MUX}")
     lines = predecode(rows)
-    c = Canvas(layout, f"datapath_{rows}x{cols}")
+    c = Canvas(layout, f"datapath_{rows}x{cols}{'_masked' if masked else ''}")
 
     def place(cell: kdb.Cell, x: float, y: float) -> None:
         trans = kdb.Trans(kdb.Vector(dbu(x), dbu(y)))
@@ -44,38 +50,38 @@ def datapath(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int) -
 
     place(array(layout, bitcell, rows, cols, dummies=1),
           -bitcell.ROW_END - bitcell.WIDTH, -bitcell.COL_END - bitcell.HEIGHT)
-    driver = load_block("wl_driver")
+    driver = wl_driver.driver(rows)
     place(driver.build(layout, rows, lines), 0, -bitcell.COL_END - bitcell.HEIGHT - driver.DEPTH)
     at = {}
     x = bitcell.WIDTH * (rows + 1) + bitcell.ROW_END
-    for name in COLUMN_BLOCKS:
+    for name in column_blocks(masked):
         at[name] = x
         place(load_block(name).build(layout, cols), x, 0)
         x += load_block(name).DEPTH
 
-    mux, sense, write = (load_block(n) for n in ("write_mux", "sense_amp", "write_driver"))
+    mux, sense, end = load_block("write_mux"), load_block("sense_amp"), at[column_blocks(masked)[-1]]
     for bit in range(cols // MUX):
         y0 = periphery.BIT * bit
         for net, y in periphery.WRITE_TRACKS.items():
-            c.rect("m4", at["write_mux"] + mux.LANDING[net], y0 + y - 12, at["write_driver"] + 189, y0 + y + 12)
+            c.rect("m4", at["write_mux"] + mux.LANDING[net], y0 + y - 12, end + 189, y0 + y + 12)
         for net, y in sense.OUTPUTS.items():  # past the write driver, to where the output latch will be
-            c.rect("m2", at["write_driver"] - 30, y0 + y - 9, x - 16, y0 + y + 9)
+            c.rect("m2", end - 30, y0 + y - 9, x - 16, y0 + y + 9)
             c.label("m2", x - 20, y0 + y, f"{net}{bit}")
     return c.cell
 
 
-def reference(bitcell: type[Bitcell], rows: int, cols: int) -> tuple[list, list[str]]:
+def reference(bitcell: type[Bitcell], rows: int, cols: int, masked: bool = False) -> tuple[list, list[str]]:
     """Intended netlist of the data path as (devices, pins), for LVS. Bitlines and wordlines are listed as
     pins too, so that each has to be the net with that name."""
     devices, pins = reference_devices(bitcell, rows, cols, 1, 1)
-    driver, lines = load_block("wl_driver"), predecode(rows)
+    driver, lines = wl_driver.driver(rows), predecode(rows)
 
     class Decoder(driver):
         @classmethod
         def nets(cls, i):
             return driver.nets(i, lines)
 
-    for block, units in ((Decoder, rows), *((load_block(n), cols) for n in COLUMN_BLOCKS)):
+    for block, units in ((Decoder, rows), *((load_block(n), cols) for n in column_blocks(masked))):
         # every block numbers its internal nets from 0
         more, names = periphery.reference_devices(block, units)
         own = {n for m in more for n in (m.d, m.g, m.s)} - set(names)

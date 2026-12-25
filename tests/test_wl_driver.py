@@ -7,17 +7,19 @@ from conftest import needs_klayout, without
 from asap7_sram import array, geom, tech
 from asap7_sram.cells import BITCELLS, periphery
 from asap7_sram.cells.bitcell import reference_devices
-from asap7_sram.cells.wl_driver import WlDriver
+from asap7_sram.cells.wl_driver import LongWlDriver, WlDriver
+from asap7_sram.macro_layout.floorplan import M4_STRAPS
 from asap7_sram.verify import drc, lvs
+from asap7_sram.views import M4_WIDE_SPACE
 
 
-def decoder(a, b, order=lambda row: row):
+def decoder(a, b, order=lambda row: row, driver=WlDriver):
     """The block as wired by predecode=(a, b), for its reference netlist. Row i gets the address of row
     order(i)."""
-    class Decoder(WlDriver):
+    class Decoder(driver):
         @classmethod
         def nets(cls, i):
-            return {**WlDriver.nets(order(i), (a, b)), "WL": f"WL{i}"}
+            return {**driver.nets(order(i), (a, b)), "WL": f"WL{i}"}
     return Decoder
 
 
@@ -40,10 +42,62 @@ def test_decoder_is_clean_and_matches(a, b, tmp_path):
     assert not matches(ly, top, decoder(a, b, lambda row: {0: 1, 1: 0}.get(row, row)), a * b)
 
 
-@pytest.mark.parametrize("units,predecode", [(6, None), (0, None), (8, (8, 2)), (128, (16, 8))])
-def test_impossible_sizes_are_rejected(units, predecode):
+@pytest.mark.parametrize("driver,units,predecode", [
+    (WlDriver, 6, None), (WlDriver, 0, None), (WlDriver, 8, (8, 2)), (WlDriver, 128, (16, 8)),
+    (WlDriver, 128, (8, 16)), (LongWlDriver, 128, (16, 8)), (LongWlDriver, 256, (8, 32))])
+def test_impossible_sizes_are_rejected(driver, units, predecode):
     with pytest.raises(ValueError):
-        WlDriver.build(geom.new_layout(), units, predecode)
+        driver.build(geom.new_layout(), units, predecode)
+
+
+# --- the driver for 128 rows, with XA on M4. 64 rows of it have the same tracks and are faster to check
+
+def placed(built, y):
+    """The block's top edge at height y, as M4 has to be on its grid."""
+    ly, cell = built
+    top = ly.create_cell(f"at_{y}".replace("-", "m"))
+    top.insert(kdb.CellInstArray(cell.cell_index(), kdb.Trans(0, geom.dbu(y - LongWlDriver.DEPTH))))
+    return ly, top
+
+
+@pytest.fixture(scope="module")
+def long():
+    ly = geom.new_layout()
+    return ly, LongWlDriver.build(ly, 64, (8, 8))
+
+
+@needs_klayout
+@pytest.mark.parametrize("b", [8, 16])
+def test_long_decoder_is_clean_and_matches(b, tmp_path):
+    ly = geom.new_layout()
+    top = LongWlDriver.build(ly, 8 * b, (8, b))
+    assert rules(*placed((ly, top), -270), tmp_path) == set()
+    assert matches(ly, top, decoder(8, b, driver=LongWlDriver), 8 * b)
+    assert not matches(ly, top, decoder(8, b, lambda row: {0: 1, 1: 0}.get(row, row), LongWlDriver), 8 * b)
+
+
+@needs_klayout
+def test_long_decoder_off_the_m4_grid_fails_drc(long, tmp_path):
+    assert rules(*placed(long, -270 - 12), tmp_path) >= {"M4.AUX.1"}
+
+
+@pytest.mark.parametrize("layer,rect", [
+    ("v1", (18, 414, 36, 432)), ("v2", (18, 414, 36, 432)), ("m3", (18, 350, 36, 390)), ("v3", (18, 315, 36, 339)),
+    ("m4", (3000, 363, 3050, 387)),
+], ids=["stub to M2", "M2 to M3", "way up", "M3 to M4", "line"])
+def test_open_way_to_m4_fails_lvs(long, layer, rect):
+    block = decoder(8, 8, driver=LongWlDriver)
+    assert matches(*without(*long, layer), block, 64)
+    assert not matches(*without(*long, layer, rect), block, 64)
+
+
+def test_m4_lines_keep_clear_of_the_supply():
+    """macro_layout draws its supply lines, 120 wide and 864 apart, across the whole data path."""
+    origin = -270 - LongWlDriver.DEPTH + LongWlDriver.LOWER
+    for y in LongWlDriver.XA_TRACKS:
+        for low in M4_STRAPS.values():
+            above = (origin + y - low) % 864  # from the lower edge of the supply line below to this line's centre
+            assert 120 + M4_WIDE_SPACE <= above - 12 and above + 12 <= 864 - M4_WIDE_SPACE
 
 
 @pytest.fixture

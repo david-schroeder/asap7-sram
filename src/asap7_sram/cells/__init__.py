@@ -14,6 +14,7 @@ BLOCKS = {
     "read_mux": ("column", "ReadMux"),
     "sense_amp": ("sense_amp", "SenseAmp"),
     "write_driver": ("write_driver", "WriteDriver"),
+    "masked_write_driver": ("write_driver", "MaskedWriteDriver"),
 }
 
 
