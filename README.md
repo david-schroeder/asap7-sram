@@ -17,8 +17,8 @@ at TT and 0.7 V. The timing and power in its views are still made up and marked 
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm. DRC clean, and LVS matches |
 | More words | 2 or 4 banks of 1 or 2 arrays, so far up to 1024 words of 36 bits. 512 × 32: 21.5 × 35.4 µm, 1024 × 32: 43.1 × 35.8 µm. DRC clean, and LVS matches |
 | Clock to output | 293 ps at TT, 348 ps at SS, 252 ps at FF, 0.7 V |
-| The same for 256 words | 366 ps at TT, 420 ps at SS, 319 ps at FF for one array of 64 × 60, without the wires between the arrays; 333, 388 and 294 ps with `--lvt` |
-| The same with banks | 380 ps at TT, 450 ps at SS, 334 ps at FF for 512 × 32, and 402, 477 and 352 ps for 1024 × 32, from the pin for clk on; one of their arrays alone takes 360, 426 and 324 ps |
+| The same for 256 words | 369 ps at TT, 432 ps at SS, 323 ps at FF for one array of 64 × 60, without the wires between the arrays; 336, 390 and 297 ps with `--lvt` |
+| The same with banks | 385 ps at TT, 452 ps at SS, 336 ps at FF for 512 × 32, and 407, 478 and 355 ps for 1024 × 32, from the pin for clk on; one of their arrays alone takes 367, 429 and 321 ps |
 | Shortest cycle | 395 ps at TT, 470 ps at SS, 340 ps at FF, 0.7 V |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
