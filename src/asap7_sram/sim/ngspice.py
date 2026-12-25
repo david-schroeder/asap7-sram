@@ -7,14 +7,18 @@ from .. import config
 from . import models
 
 
+ROOM = 27.0  # C, where the transistor cards are nominal and ngspice simulates without being told
+
+
 def run(circuit: str, sweeps: dict[str, tuple[str, list[str]]], corner: str = "TT",
-        timeout: float = 60) -> dict[str, list[list[float]]]:
+        timeout: float = 60, temperature: float = ROOM) -> dict[str, list[list[float]]]:
     """`sweeps` maps a result name to (analysis command, vectors to save). Each result is a list
     of rows [sweep value, vector 0, vector 1, ...]."""
-    control = [f"pre_osdi {models.osdi()}"]
+    # ngspice's own start file may ask for 8 threads, which only slows down several runs at the same time
+    control = [f"pre_osdi {models.osdi()}", "pre_set num_threads=1"]
     for name, (analysis, vectors) in sweeps.items():
         control += [analysis, f"wrdata {name}.txt {' '.join(vectors)}"]
-    deck = "\n".join(["* asap7-sram", f".include {models.cards(corner)}", circuit,
+    deck = "\n".join(["* asap7-sram", f".include {models.cards(corner)}", f".temp {temperature}", circuit,
                       ".control", *control, "quit", ".endc", ".end", ""])
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "deck.cir").write_text(deck)

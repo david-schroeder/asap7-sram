@@ -1,0 +1,139 @@
+"""The simulation of the macro as it is drawn: the smaller network behaves like the full one, whole accesses agree
+with sim/access.py, and a damaged layout or a design that cannot work is noticed. The macro has two bits only, which
+is faster; for eight bits see tests/test_characterized.py."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+from conftest import needs_pdk, needs_sim, without
+
+from asap7_sram import geom, macro_layout
+from asap7_sram.cells import BITCELLS
+from asap7_sram.control import Timing
+from asap7_sram.macro_layout import openroad
+from asap7_sram.pex import tables
+from asap7_sram.pex.extract import GROUND, Device
+from asap7_sram.pex.reduce import Network, drop_small_caps, eliminate, merge_fingers
+from asap7_sram.sim import access, extracted
+from asap7_sram.sim.access import Op
+
+TOLERANCE = 0.05  # between the delays of both simulations. They are 2.5 % apart here, 2 to 4 % with eight bits
+CYCLE = 400
+FAR, NEAR = 3, 63
+MEMORY = {FAR: 0b10, NEAR: 0b10}
+OPS = [Op(FAR, 0b01, we=True), Op(FAR), Op(NEAR)]  # both outputs rise and fall, else a cut RDLB1 is not noticed
+
+
+# --- the smaller network ---------------------------------------------------------------------------------
+
+def line(pieces: int) -> Network:
+    """A wire of 1 kohm and 10 fF between two transistors."""
+    dev = Device("a", "nmos_rvt", GROUND, "n0", GROUND, 2, 0, 0)
+    net = Network([dev, replace(dev, name="b", g=f"n{pieces}")])
+    for i in range(pieces):
+        net.resistor(f"n{i}", f"n{i + 1}", 1000 / pieces)
+        for n in (i, i + 1):
+            net.cap(f"n{n}", GROUND, 10 / pieces / 2)
+    return net
+
+
+def elmore(net: Network) -> float:
+    """ps from n0 to the other end."""
+    chain = sorted(net.g, key=lambda n: int(n[1:]))
+    return sum(sum(net.c[m][GROUND] for m in chain[i:]) / net.g[chain[i - 1]][chain[i]] / 1000
+               for i in range(1, len(chain)))
+
+
+def test_fast_nodes_go_and_the_delay_stays():
+    net, full = line(100), line(100)
+    eliminate(net, 0.2)
+    assert 5 <= len(net.g) < 20
+    assert max(1 / g for near in net.g.values() for g in near.values()) < 1000 / 3  # not all in one piece
+    assert net.total() == pytest.approx(10)
+    assert sum(1 / net.g[a][b] for a in net.g for b in net.g[a]) / 2 == pytest.approx(1000)
+    assert elmore(net) == pytest.approx(elmore(full), rel=1e-6)
+
+
+def test_transistors_and_kept_nodes_stay():
+    net = line(100)
+    eliminate(net, 1e9, keep=["n30"])
+    assert net.g.keys() == {"n0", "n30", "n100"}
+
+
+def test_fingers_are_joined():
+    of = {"d0": "D", "d1": "D", "g0": "G", "g1": "G", GROUND: GROUND}
+    net = Network([Device("a", "nmos_rvt", "d0", "g0", GROUND, 2, 0, 0),
+                   Device("b", "nmos_rvt", GROUND, "g1", "d1", 3, 0, 0)])
+    net.resistor("d0", "x", 100)
+    net.resistor("d1", "x", 100)
+    merged = merge_fingers(net, of)
+    dev, = merged.devices
+    assert dev.nfin == 5 and {dev.d, dev.s} & {GROUND}
+    assert 1 / merged.g["x"][({dev.d, dev.s} - {GROUND}).pop()] == pytest.approx(50)
+
+
+def test_small_capacitors_go_to_ground():
+    net = Network([])
+    net.cap("a", "b", 0.001)
+    net.cap("a", "c", 1)
+    drop_small_caps(net, 0.005)
+    assert net.c["b"] == {GROUND: 0.001} and net.c["a"] == {"c": 1, GROUND: 0.001}
+
+
+# --- whole accesses --------------------------------------------------------------------------------------
+
+simulated = [needs_pdk, needs_sim, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
+             pytest.mark.skipif(not tables.available(), reason="capacitance tables not found, set ORFS")]
+
+
+def build(timing: Timing = Timing()):
+    ly = geom.new_layout()
+    return ly, macro_layout.build(ly, BITCELLS["111"], 16, 8, timing)
+
+
+def simulate(m: extracted.Model, **settings) -> access.Result:
+    return extracted.simulate(m, OPS, **{"cycle": CYCLE, "memory": dict(MEMORY)} | settings)
+
+
+@pytest.fixture(scope="module")
+def macro():
+    ly, built = build()
+    return ly, built, extracted.model(built, ly)
+
+
+@pytest.fixture(scope="module")
+def result(macro):
+    return simulate(macro[2])
+
+
+class TestAccess:
+    pytestmark = simulated
+
+    def test_agrees_with_the_other_simulation(self, result):
+        """The first cycle does not count: nobody knows what the output latches start with."""
+        other = access.simulate(OPS, cycle=CYCLE, cols=8, memory=dict(MEMORY))
+        assert result.ok and other.ok, (result, other)
+        for a, b in zip(result.cycles[1:], other.cycles[1:]):
+            assert a.output == b.output
+            assert a.delay == pytest.approx(b.delay, rel=TOLERANCE)
+            assert a.split == pytest.approx(b.split, rel=2 * TOLERANCE)
+
+    def test_a_cut_wire_is_noticed(self, macro, result):
+        ly, built, _ = macro
+
+        def cut(net: str | None) -> access.Result:
+            via = [rect for layer, rect in built.routes[net].shapes if layer == "v1"][:1] if net else []
+            return simulate(extracted.model(built, *without(ly, built.cell, "v1", *via)))
+
+        with ThreadPoolExecutor(4) as pool:
+            copy, *damaged = pool.map(cut, (None, "RDLB1", "bit0_dn", "YB3"))
+        assert copy.ok and [c.delay for c in copy.cycles[1:]] == pytest.approx([c.delay for c in result.cycles[1:]])
+        assert not any(r.ok for r in damaged), damaged
+
+    def test_a_sense_amplifier_that_starts_too_early_is_noticed(self):
+        ly, built = build(Timing(sense=("AND2x2",)))
+        assert not simulate(extracted.model(built, ly)).ok
+
+    def test_only_addresses_with_real_cells(self, macro):
+        with pytest.raises(ValueError, match="rows 0 and 15"):
+            extracted.measure(macro[2], [Op(4)])

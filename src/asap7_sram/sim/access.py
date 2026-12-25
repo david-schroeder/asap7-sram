@@ -156,14 +156,25 @@ def _inside(n: control.Netlist, wires: dict[str, float], level: str) -> dict[str
     return out
 
 
-def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float) -> list[tuple[float, float]]:
+def _clock(count: int, cycle: float, high: float = 0.5, slew: float = SLEW,
+           first: float = START) -> list[tuple[float, float]]:
+    """`count` cycles from the edge at `first` on, with clk high for the part `high` of each."""
+    points = [(0.0, 0.0)]
+    for i in range(count):
+        for t, v in ((first + i * cycle, 1), (first + (i + high) * cycle, 0)):
+            points += [(t - slew / 2, 1 - v), (t + slew / 2, v)]
+    return points
+
+
+def _wave(ops: list[Op], value, cycle: float, setup: float, hold: float,
+          slew: float = SLEW, first: float = START) -> list[tuple[float, float]]:
     """An input that is right only from `setup` before to `hold` after each edge, and inverted between."""
     points = [(0.0, 1 - value(ops[0]))]
     for i, op in enumerate(ops):
-        edge, v = START + i * cycle, value(op)
+        edge, v = first + i * cycle, value(op)
         for t, level in ((edge - setup, v), (edge + hold, 1 - v)):
             if level != points[-1][1]:
-                points += [(t - SLEW / 2, points[-1][1]), (t + SLEW / 2, level)]
+                points += [(t - slew / 2, points[-1][1]), (t + slew / 2, level)]
     return points
 
 
@@ -301,38 +312,9 @@ class _Waves:
         return out
 
 
-def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
-             bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
-             memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
-             hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
-             wires: dict[str, float] = LENGTHS) -> Result:
-    """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
-    `memory` is what they hold at the start, by address; `logic` replaces the control logic. `level` picks the
-    wires, one of pex.process.LEVELS, and `wires` has the length of each in um. `high` is the part of a cycle that
-    clk is high."""
-    n_bits = cols // MUX
-    bits = (0, n_bits - 1) if bits is None else bits
+def _probes(rows: int, bits: tuple[int, ...]) -> list[str]:
+    """The nodes that `_judge` looks at."""
     real = (0, rows - 1)
-    if any(op.addr // MUX not in real for op in ops):
-        raise ValueError(f"only the addresses of rows {real} have real cells")
-    mask = sum(1 << b for b in bits)
-    memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
-    d = _Deck(vdd, level)
-    _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip, wires)
-
-    stop = START + len(ops) * cycle + TAIL
-    clock = [(0.0, 0.0)]
-    for i in range(len(ops)):
-        for t, v in ((START + i * cycle, 1), (START + (i + high) * cycle, 0)):
-            clock += [(t - SLEW / 2, 1 - v), (t + SLEW / 2, v)]
-    d.source("clk", clock)
-    d.source("ce", _wave(ops, lambda op: int(op.ce), cycle, setup, hold))
-    d.source("we", _wave(ops, lambda op: int(op.we), cycle, setup, hold))
-    for i in range((MUX * rows).bit_length() - 1):
-        d.source(f"addr{i}", _wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
-    for b in bits:
-        d.source(f"wd{b}", _wave(ops, lambda op, b=b: op.data >> b & 1, cycle, setup, hold))
-
     near, far = bits[0], bits[-1]
     nodes = [f"{n}_{b}" for b in (near, far) for n in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY")
                                                                                 for c in range(MUX)))]
@@ -340,13 +322,15 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
     nodes += [f"{n}{b}" for b in bits for n in ("rd", "rdl", "rdlb")]
     nodes += [f"{n}{b}_{c}_{i}" for b in bits for c in range(MUX) for n in ("BL", "BLB") for i in (0, 4)]
     nodes += [f"{q}{r}_{b}_{c}" for r in real for b in bits for c in range(MUX) for q in ("q", "qb")]
-    nodes = list(dict.fromkeys(nodes))
-    res = ngspice.run("\n".join(d.lines), {"tran": (f"tran {step}p {stop}p", [f"v({n})" for n in nodes])},
-                      corner, timeout=600)["tran"]
-    w = _Waves(res, nodes)
-    if w.t[-1] < stop - 1:
-        raise RuntimeError(f"the simulation stopped at {w.t[-1]:.0f} ps of {stop:.0f} ps")
+    return list(dict.fromkeys(nodes))
 
+
+def _judge(w: _Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...], memory: dict[int, int],
+           vdd: float, stop: float, first: float = START) -> Result:
+    """What happened in a simulation up to `stop`. `memory` is what the real rows held at the start; it is
+    changed to what they should hold at the end."""
+    real, near, far = (0, rows - 1), bits[0], bits[-1]
+    mask, nodes = sum(1 << b for b in bits), list(w.v)
     spans = {}
     for line in ("PCHB", "SPCB", "SAE", "YB", "WY", "WL"):
         names = ([f"wl{r}_{b}" for r in real for b in (near, far)] if line == "WL" else
@@ -356,7 +340,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
 
     cycles, last = [], None
     for i, op in enumerate(ops):
-        edge = START + i * cycle
+        edge = first + i * cycle
         expected = memory[op.addr] & mask if op.ce else last
         if op.ce and op.we:
             memory[op.addr] = op.data
@@ -377,6 +361,43 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
                     span = w.v[node][w.index(a):w.index(b) + 1]
                     glitch = max(glitch, vdd - min(span) if line == "YB" else max(span))
     return Result(cycles, margins, kept, glitch)
+
+
+def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int = 16, cols: int = 32,
+             bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
+             memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
+             hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
+             wires: dict[str, float] = LENGTHS, temperature: float = ngspice.ROOM) -> Result:
+    """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
+    `memory` is what they hold at the start, by address; `logic` replaces the control logic. `level` picks the
+    wires, one of pex.process.LEVELS, and `wires` has the length of each in um. `high` is the part of a cycle that
+    clk is high."""
+    n_bits = cols // MUX
+    bits = (0, n_bits - 1) if bits is None else bits
+    real = (0, rows - 1)
+    if any(op.addr // MUX not in real for op in ops):
+        raise ValueError(f"only the addresses of rows {real} have real cells")
+    memory = {MUX * r + c: 0 for r in real for c in range(MUX)} | (memory or {})
+    d = _Deck(vdd, level)
+    _circuit(d, rows, cols, bits, logic or control.control(rows), memory, flip, wires)
+
+    stop = START + len(ops) * cycle + TAIL
+    d.source("clk", _clock(len(ops), cycle, high))
+    d.source("ce", _wave(ops, lambda op: int(op.ce), cycle, setup, hold))
+    d.source("we", _wave(ops, lambda op: int(op.we), cycle, setup, hold))
+    for i in range((MUX * rows).bit_length() - 1):
+        d.source(f"addr{i}", _wave(ops, lambda op, i=i: op.addr >> i & 1, cycle, setup, hold))
+    for b in bits:
+        d.source(f"wd{b}", _wave(ops, lambda op, b=b: op.data >> b & 1, cycle, setup, hold))
+
+    nodes = _probes(rows, bits)
+    res = ngspice.run("\n".join(d.lines), {"tran": (f"tran {step}p {stop}p", [f"v({n})" for n in nodes])},
+                      corner, timeout=600, temperature=temperature)["tran"]
+    w = _Waves(res, nodes)
+    if w.t[-1] < stop - 1:
+        raise RuntimeError(f"the simulation stopped at {w.t[-1]:.0f} ps of {stop:.0f} ps")
+
+    return _judge(w, ops, cycle, rows, bits, memory, vdd, stop)
 
 
 def _margin(spans, first: str, second: str, accesses: list[Op]) -> float:
