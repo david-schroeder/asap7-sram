@@ -81,9 +81,9 @@ def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
 
 
 @needs_klayout
-def test_original_buffers_break_a_rule(small, tmp_path, monkeypatch):
+def test_cell_that_breaks_a_rule_is_noticed(small, tmp_path):
+    """BUFx2 does, see tests/test_pdk_baseline.py."""
     assert not markers(*without(small[0], small[1].cell, "m1"), tmp_path)
-    monkeypatch.setattr(logic, "CLEAN", {})
     ly, built = build(16, 8, Timing(amplify=("AND2x2", "BUFx2")))
     assert {m.rule for m in markers(ly, built.cell, tmp_path)} == {"SDT.ACTIVE.AUX.2"}
 

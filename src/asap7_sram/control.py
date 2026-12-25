@@ -27,7 +27,7 @@ there to SAE adds nothing to it.
 
 Why a delay chain and not a replica bitline: at 16 rows most of the time up to SAE is spent in gates, which
 the chain follows. A replica needs its own column in the array. With the wires of the first macro the sense lines
-are 135 to 155 mV apart at SAE over TT, SS and FF at 0.7 V, and 109 mV both at SS with the pessimistic wires of pex
+are 133 to 155 mV apart at SAE over TT, SS and FF at 0.7 V, and 109 mV both at SS with the pessimistic wires of pex
 and at SS and 0.63 V. The assumed offset of the amplifier is 30 mV. More rows change that: the default Timing fits
 16 rows only, and leaves about 65 mV with 64 rows.
 

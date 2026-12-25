@@ -14,7 +14,7 @@ from pathlib import Path
 
 import klayout.db as kdb
 
-from .. import control, macro, tech, views
+from .. import macro, tech, views
 from ..cells import Bitcell
 from ..circuits import MUX
 from ..control import Timing
@@ -162,12 +162,6 @@ def description(built: MacroLayout) -> views.Macro:
     m = views.Macro(built.cell.name, built.plan.rows * MUX, built.plan.cols // MUX, built.plan.width,
                     built.plan.height, (), _NO_TIMING, _NO_POWER, made_up="all timing and power")
     return replace(m, pins=tuple(views.Pin(n, built.pins[n]) for n in m.pin_names()))
-
-
-def replaced(rows: int, timing: Timing = Timing()) -> dict[str, str]:
-    """Cells of the netlists that the layout replaces because they break a design rule."""
-    used = control.control(rows, timing).cells() + control.bit_slice().cells()
-    return {old: new for old, new in logic.CLEAN.items() if old in used}
 
 
 def _supplies(plan: Floorplan) -> Iterator[tuple[str, str, Rect]]:
