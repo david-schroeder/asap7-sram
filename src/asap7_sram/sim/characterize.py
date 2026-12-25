@@ -24,9 +24,8 @@ access, and taken out of the energy of reads and writes. Those are averages over
 of the outputs switch. Leakage is the current between two cycles, with the cells added that the simulation leaves out.
 """
 import random
-import time
 from collections.abc import Callable
-from concurrent.futures import Executor
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 
 from ..circuits import MUX
@@ -53,38 +52,24 @@ _KINDS = ("read", "write", "read", "read", "write", "write", "read", "write", "w
           "write")  # of cycles for the energy; every order of two is there three times or more
 
 
-def measure(m: Model, high: Model, c: Corner, pool: Executor, log: Callable[[str], None] = lambda text: None) -> dict:
-    """Everything about one corner, in ps, fF, fJ and uW, ready for JSON. `high` is the same macro with the slowest
-    wires of pex.process. Each simulation is a job for `pool`."""
-    def job(name: str, function, *args):
-        def run():
-            start = time.monotonic()
-            try:
-                result = function(*args)
-            except Exception as error:  # the results are only collected at the end, which can be an hour later
-                log(f"{c.process}: {name} FAILED, {error}")
-                raise
-            log(f"{c.process}: {name} took {time.monotonic() - start:.0f} s")
-            return result
-        return pool.submit(run)
-
+def measure(m: Model, high: Model, c: Corner, job: Callable[..., Future]) -> dict:
+    """Everything about one corner, in ps, fF, fJ and uW. `high` is the same macro with the slowest wires of
+    pex.process. `job(name, function, *arguments)` starts one simulation, or a search of several, and `urgent=True` puts it first."""
     usual = (LOAD,) * m.bits
-    first = job("first access", _delay, m, c, SLEW, usual, LONG).result()
-    delay = max(max(first[edge]["delay"]) for edge in first)
-    cycle, tight = 2 * delay, 1.6 * delay
-    by_slew = {s: job(f"slew {s}", _delay, m, c, s, usual, cycle) for s in SLEWS}
+    delay = _worst(job("first access", _delay, m, c, SLEW, usual, LONG, urgent=True).result())
+    cycle, tight, pulse = 2 * delay, 1.6 * delay, PULSE * delay
+    by_slew = {s: job(f"clk slew {s}", _delay, m, c, s, usual, cycle) for s in SLEWS}
     by_load = [job(f"loads {loads}", _delay, m, c, SLEW, loads, cycle) for loads in _loads(m.bits)]
     last = job("slowest slew and largest load", _delay, m, c, SLEWS[-1], (LOADS[-1],) * m.bits, cycle)
     slow = job("slow wires", _delay, high, c, SLEW, usual, cycle)
     energy = job("energy", _energy, m, c, 3 * delay)
     searched = {(which, kind, names, a, b): job(
-        f"{kind} of {', '.join(names)} at {a} and {b} ps", constraints.search, wires, names, kind, c.process, c.voltage,
-        c.temperature, a, b, tight + 1.6 * max(a, b))
+        f"{kind} of {', '.join(names)} at {a} and {b} ps, {which} wires", constraints.search, wires, names, kind,
+        c.process, c.voltage, c.temperature, a, b, tight + 1.6 * max(a, b))
         for which, wires, pairs in (("nominal", m, [(a, b) for a in CONSTRAINT_SLEWS for b in CONSTRAINT_SLEWS]),
                                     ("high", high, [(CONSTRAINT_SLEWS[1],) * 2]))
         for kind in ("setup", "hold") for names in constraints.GROUPS for a, b in pairs}
-    pulse = PULSE * delay
-    period = _period(m, c, cycle, delay, pulse, pool)
+    period = _period(m, c, cycle, delay, pulse, job)
     slews = {s: f.result() for s, f in by_slew.items()}
     table, out_slew = _tables(slews, list(zip(_loads(m.bits), (f.result() for f in by_load))))
 
@@ -101,13 +86,7 @@ def measure(m: Model, high: Model, c: Corner, pool: Executor, log: Callable[[str
                **{f"{kind} of {n}, slow wires": [searched["nominal", kind, names, *at].result()[n],
                                                  searched["high", kind, names, *at].result()[n]]
                   for kind in ("setup", "hold") for names in constraints.GROUPS for n in names}}}
-    return _rounded(out)
-
-
-def _rounded(x):
-    if isinstance(x, dict):
-        return {k: _rounded(v) for k, v in x.items()}
-    return [_rounded(v) for v in x] if isinstance(x, list) else float(f"{x:.4g}")
+    return out
 
 
 # --- one simulation each ---------------------------------------------------------------------------------
@@ -176,29 +155,33 @@ def _tables(by_slew: dict[float, dict], by_load: list[tuple]) -> tuple[list[list
             [slews[fF] for fF in LOADS])
 
 
-def _as_good(r: Result, relaxed: Result) -> bool:
+def _access(m: Model, c: Corner, cycle: float, high: float) -> dict:
+    """What `_as_good` compares, for a run with clk high for the part `high` of each cycle."""
+    ops, memory = _sequence(m)
+    r = extracted.simulate(m, ops, cycle=cycle, memory=memory, high=high, setup=100, hold=100, **_settings(c))
+    return {"right": _right(r), "delay": [x.delay for x in r.cycles], "split": [x.split for x in r.cycles],
+            "margins": [r.margins["precharge off before wordline on"],
+                        r.margins["read mux off before sense amplifier on"]]}
+
+
+def _as_good(r: dict, relaxed: dict) -> bool:
     """Everything right, no output more than 3 ps later than with a long cycle, no split on the sense lines more than
     10 mV smaller, and the order of the control lines within 3 ps of what it was."""
-    if not _right(r):
-        return False
-    pairs = list(zip(r.cycles, relaxed.cycles))[1:]
-    return (all(a.delay <= b.delay + 3 for a, b in pairs if a.delay and b.delay)
-            and all(a.split >= b.split - 10 for a, b in pairs if a.split is not None)
-            and all(r.margins[k] >= relaxed.margins[k] - 3 for k in ("precharge off before wordline on",
-                                                                     "read mux off before sense amplifier on")))
+    return (r["right"]
+            and all(a <= b + 3 for a, b in zip(r["delay"][1:], relaxed["delay"][1:]) if a and b)
+            and all(a >= b - 10 for a, b in zip(r["split"][1:], relaxed["split"][1:]) if a is not None)
+            and all(a >= b - 3 for a, b in zip(r["margins"], relaxed["margins"])))
 
 
-def _period(m: Model, c: Corner, relaxed: float, delay: float, pulse: float, pool: Executor) -> float:
+def _period(m: Model, c: Corner, relaxed: float, delay: float, pulse: float, job: Callable[..., Future]) -> float:
     """The shortest cycle in ps, up to 4 ps too long, if clk is high or low for `pulse` ps or more."""
-    ops, memory = _sequence(m)
-
-    def run(cycle: float) -> list:
-        return [pool.submit(extracted.simulate, m, ops, cycle=cycle, memory=dict(memory), high=high, setup=100,
-                            hold=100, **_settings(c)) for high in (pulse / cycle, 1 - pulse / cycle)]
+    def run(cycle: float) -> list[Future]:
+        return [job(f"cycle {cycle:.1f} ps, clk {level} for {pulse:.1f} ps", _access, m, c, cycle, high, urgent=True)
+                for level, high in (("high", pulse / cycle), ("low", 1 - pulse / cycle))]
 
     good, bad, reference = relaxed, delay, [f.result() for f in run(relaxed)]
-    if not all(map(_right, reference)):
-        raise RuntimeError(f"wrong data at {c} if clk is high or low for {pulse:.0f} ps: {reference}")
+    if not all(r["right"] for r in reference):
+        raise RuntimeError(f"wrong data at {c} if clk is high or low for {pulse:.0f} ps")
     while good - bad > 4:
         tried = [good - (good - bad) * k / 3 for k in (1, 2)]
         runs = [run(x) for x in tried]

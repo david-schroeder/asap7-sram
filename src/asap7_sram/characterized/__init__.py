@@ -7,8 +7,8 @@ and simulates. `views_of` refuses results with another fingerprint. Margins are 
 file has the results without them.
 """
 import ast
-import hashlib
 import json
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -16,14 +16,15 @@ from pathlib import Path
 
 import klayout.db as kdb
 
-from .. import macro_layout, tech, views
+from .. import config, macro_layout, tech, views
 from ..macro_layout import MacroLayout
 from ..pex import tables
 from ..sim import characterize, extracted, models
 from ..verify import lvs
+from .jobs import Jobs, digest
 
 FOLDER = Path(__file__).parent
-JOBS = 8  # simulations at a time
+JOBS = 6  # simulations at a time, each with up to @MB@ of memory
 
 # --- margins ------------------------------------------------------------------------------------------------
 # Already in the simulations: the sense amplifiers have an offset of path.OFFSET against them, the worst data and
@@ -42,7 +43,7 @@ class Stale(Exception):
 
 
 def views_of(built: MacroLayout, layout: kdb.Layout) -> list[views.Macro]:
-    """A description of the macro at each corner. Raises Stale without up-to-date results."""
+    """A description of the macro at each corner that is complete. Raises Stale without up-to-date results."""
     path = file(built)
     if not path.exists():
         raise Stale(f"{built.cell.name} has not been characterized")
@@ -53,7 +54,8 @@ def views_of(built: MacroLayout, layout: kdb.Layout) -> list[views.Macro]:
     changed = [part for part in now | then if now.get(part) != then.get(part)]
     if changed:
         raise Stale(f"{built.cell.name} was characterized with another {', '.join(changed)}")
-    return [describe(macro_layout.description(built), c, data["corners"][c.process]) for c in characterize.CORNERS]
+    return [describe(macro_layout.description(built), c, data["corners"][c.process]) for c in characterize.CORNERS
+            if c.process in data["corners"]]
 
 
 def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro:
@@ -82,21 +84,37 @@ def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro
 
 
 def run(built: MacroLayout, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
-    """Characterize the macro and write its file. Takes about 7 CPU hours for 64 words of 8 bits."""
-    nominal, high = (extracted.model(built, layout, level=level) for level in ("nominal", "high"))
+    """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. If this is
+    interrupted, the next call goes on from there."""
+    models_ = [extracted.model(built, layout, level=level) for level in ("nominal", "high")]
     prints = fingerprint(built, layout)
-    with ThreadPoolExecutor(JOBS) as pool, ThreadPoolExecutor(len(characterize.CORNERS)) as corners:
-        results = dict(zip([c.process for c in characterize.CORNERS], corners.map(
-            lambda c: characterize.measure(nominal, high, c, pool, log), characterize.CORNERS)))
-    data = {"conditions": {c.process: asdict(c) for c in characterize.CORNERS}, "fingerprint": prints,
-            "corners": results}
-    path = file(built)
-    path.write_text(_text(data) + "\n")
+    jobs = Jobs(config.BUILD / "characterize" / f"{built.cell.name}_{digest(json.dumps(prints))}", JOBS, log)
+    path, results, writing = file(built), {}, threading.Lock()
+    order = sorted(characterize.CORNERS, key=lambda c: c.process != "TT")
+
+    def corner(rank: int) -> None:
+        c = order[rank]
+        result = _rounded(characterize.measure(*models_, c, lambda name, *job, urgent=False: jobs.submit(
+            (rank, not urgent), f"{c.process}, {name}", *job)))
+        with writing:
+            results[c.process] = {"conditions": asdict(c), **result}
+            path.write_text(_text({"fingerprint": prints, "corners": results}) + "\n")
+        log(f"{c.process} is complete")
+
+    with ThreadPoolExecutor(len(order)) as pool:
+        for done in [pool.submit(corner, rank) for rank in range(len(order))]:
+            done.result()
     return path
 
 
 def file(built: MacroLayout) -> Path:
     return FOLDER / f"{built.cell.name}.json"
+
+
+def _rounded(x):
+    if isinstance(x, dict):
+        return {k: _rounded(v) for k, v in x.items()}
+    return [_rounded(v) for v in x] if isinstance(x, list) else float(f"{x:.4g}")
 
 
 def _text(x, indent: int = 0) -> str:
@@ -119,11 +137,7 @@ def fingerprint(built: MacroLayout, layout: kdb.Layout) -> dict[str, str]:
              "transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
              "capacitance table": tables.RULES.read_text()}
     parts |= {name: _code((FOLDER.parent / name).read_text()) for name in _CODE}
-    return {part: _digest(text) for part, text in parts.items()}
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+    return {part: digest(text) for part, text in parts.items()}
 
 
 def _shapes(layout: kdb.Layout, top: kdb.Cell) -> str:

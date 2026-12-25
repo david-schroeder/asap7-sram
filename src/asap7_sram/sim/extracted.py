@@ -61,6 +61,8 @@ class Model:
 
 def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, level: str = "nominal") -> Model:
     """Extract the macro, or `cell` if that is given: a copy with the same names in the same places."""
+    if not isinstance(built, MacroLayout):
+        raise ValueError(f"{built.cell.name} has several arrays, and only macros of one can be simulated as a whole")
     return from_extraction(built, pex.extract(layout, cell or built.cell, pex.process(level)))
 
 
@@ -307,7 +309,7 @@ def transient(lines: list[str], vectors: dict[str, str], stop: float, corner: st
         return text.replace("[", "_").replace("]", "")
 
     for step in steps:
-        rows = ngspice.run(plain("\n".join([OPTIONS, *lines])),
+        rows = ngspice.run(plain("\n".join([OPTIONS, f".save {' '.join(vectors.values())}", *lines])),
                            {"tran": (f"tran {step}p {stop}p", list(map(plain, vectors.values())))},
                            corner, timeout=3000, temperature=temperature)["tran"]
         w = access._Waves(rows, list(vectors))

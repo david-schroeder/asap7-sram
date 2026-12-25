@@ -2,7 +2,8 @@
 does something else.
 
 Only the standard cells and wordline drivers that can influence what is watched are simulated, with the extracted
-wires between them. All other transistors on their nets stay as loads, with both ends at a supply.
+wires between them. All other transistors on their nets stay as loads, with both ends at a supply, in up to LOADS
+places along the net.
 
 An input changes once per cycle, `x` before (setup) or after (hold) the rising edge of clk, and to the other value
 every time. A cycle passes if everything that the input controls does the same as in a cycle where `x` is large: the
@@ -29,6 +30,7 @@ STEP = 2.0  # ps, how finely a time is searched for
 POINTS = 2  # times tried in one simulation, each for a rising and a falling input. A simulation with n of them takes
 # 2 (n + 1) cycles and makes the gap n + 1 times smaller, and that is fastest with 2
 GROUPS = (("we_in", "wd_in"), ("addr_in",), ("ce_in",))  # tested together. Without ce_in the address does nothing
+LOADS = 4  # for each net and model
 SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
 
 
@@ -66,10 +68,13 @@ def front(m: Model, names: tuple[str, ...]) -> Front:
     alive = {m.of[n] for d in devices for n in (d.d, d.g, d.s)}
     for d in others:
         if m.of[d.g] in alive and d.g not in m.network.fixed:
-            loads[d.g, d.model].append(d)
+            loads[m.of[d.g], d.model].append(d)
     for (_, model), group in loads.items():
-        rest = VDD if model[0] == "p" else GROUND
-        devices.append(replace(group[0], d=rest, s=rest, nfin=sum(d.nfin for d in group)))
+        rest, count = VDD if model[0] == "p" else GROUND, min(LOADS, len(group))
+        group.sort(key=lambda d: (d.x, d.y))
+        for i in range(count):
+            part = group[len(group) * i // count:len(group) * (i + 1) // count]
+            devices.append(replace(part[len(part) // 2], d=rest, s=rest, nfin=sum(d.nfin for d in part)))
     net = replace(m.network, devices=devices)
     alive |= {p for group in pins.values() for p in group}
     dead = {n: GROUND for n in {*net.g, *net.c} - net.fixed if m.of[n] not in alive}

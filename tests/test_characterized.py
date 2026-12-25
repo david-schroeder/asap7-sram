@@ -49,7 +49,7 @@ def test_stale_results_are_refused(macro, tmp_path, monkeypatch):
 
     damaged, cell = without(ly, built.cell, "m2", built.routes["YB3"].shapes[0][1])
     for shapes, same in ((without(ly, built.cell, "m2"), True), ((damaged, cell), False)):
-        assert (characterized._digest(characterized._shapes(*shapes)) == prints["layout"]) == same
+        assert (characterized.digest(characterized._shapes(*shapes)) == prints["layout"]) == same
 
     code = "def f():\n    return 1\n"
     assert characterized._code('def f():\n    """One."""\n    return 1  # really\n') == characterized._code(code)
