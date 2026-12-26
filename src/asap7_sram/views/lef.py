@@ -32,9 +32,10 @@ def text(macro: Macro, layout: kdb.Layout, cell: kdb.Cell) -> str:
     shapes = {p.name: p.shapes for p in macro.pins}
     for name in macro.pin_names():
         supply = SUPPLIES.get(name)
-        direction = "INOUT" if supply else macro.signals[name.split("[")[0]][1].upper()
+        signal = next((name.removeprefix(p) for p in macro.prefixes if name.startswith(p)), name).split("[")[0]
+        direction = "INOUT" if supply else macro.signals[signal][1].upper()
         lines += [f"  PIN {name}", f"    DIRECTION {direction} ;",
-                  f"    USE {supply or ('CLOCK' if name == 'clk' else 'SIGNAL')} ;"]
+                  f"    USE {supply or ('CLOCK' if signal == 'clk' else 'SIGNAL')} ;"]
         lines += [] if supply else ["    SHAPE ABUTMENT ;"]
         lines += ["    PORT", "      LAYER M4 ;", *(f"      RECT {_rect(r)} ;" for r in shapes[name]),
                   "    END", f"  END {name}"]

@@ -7,7 +7,7 @@ from . import array, config, geom, macro, macro_layout, pex, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .circuits import MUX
-from .macro_layout import assembly
+from .macro_layout import assembly, copies
 from .pex import spice
 from .sim import margins, models, path
 from .verify import drc, lvs
@@ -101,18 +101,29 @@ def cmd_macro(args) -> int:
         except ValueError as error:
             sys.exit(f"asram: {error}")
     number, count = split
+    shape = args.arrange
+    several = args.copies or (shape[0] * shape[1] if shape else 0)
+    if several:
+        try:
+            copies.check(several, shape)
+        except ValueError as error:
+            sys.exit(f"asram: {error}")
     folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
     built = assembly.build(ly, cell, words, bits, folder=folder, lvt=not args.rvt, count=count, number=number,
                            mask=args.mask)
+    described, reference, summary = macro_layout.description, assembly.reference, assembly.summary
+    if several:
+        built = copies.build(ly, built, several, shape)
+        described, reference, summary = copies.describe, copies.reference, copies.summary
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
     print(f"{built.cell.name}: {built.width / 1000:.3f} x {built.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
-    print("  " + assembly.summary(built))
+    print("  " + summary(built))
     wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
-    described = macro_layout.description(built)
+    described = described(built)
     print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
     print(f"  the views are not for use: {described.made_up} is made up")
-    return _check(gds, ly, built.cell, *assembly.reference(built, cell))
+    return _check(gds, ly, built.cell, *reference(built, cell))
 
 
 def cmd_margins(args) -> int:
@@ -201,6 +212,13 @@ def cmd_render(args) -> int:
     return 0
 
 
+def _columns_and_rows(text: str) -> tuple[int, int]:
+    columns, x, rows = text.partition("x")
+    if not (columns.isdecimal() and x and rows.isdecimal()):
+        raise argparse.ArgumentTypeError(f"{text} has to be like 2x2")
+    return int(columns), int(rows)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="asram", description=__doc__)
     sub = ap.add_subparsers(required=True)
@@ -245,6 +263,10 @@ def main(argv=None) -> int:
                            help="no low threshold cells on the critical path, for less leakage")
             p.add_argument("--mask", type=int, metavar="BITS",
                            help="with a write mask that has one bit for every BITS bits of data")
+            p.add_argument("--copies", type=int, metavar="N",
+                           help="so many independent copies next to each other in one macro, 2 to 16")
+            p.add_argument("--arrange", type=_columns_and_rows, metavar="CxR",
+                           help="the copies in C columns and R rows; by default as close to a square as possible")
         if fn is cmd_path:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):
