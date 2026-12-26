@@ -66,7 +66,8 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 `asram macro` takes them from `src/asap7_sram/characterized/`, which has a file for each macro. That file belongs to one
 layout, one set of models and one version of the simulation code. If any of them changes, or if there is no file,
 `asram macro` says so and writes views with made-up numbers, whose names start with `MADE_UP_`, until `asram characterize`
-has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them.
+has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them,
+and finished steps in `build/characterize/`. The steps are in `steps.py`, and each can run in a process of its own.
 
 The 64 × 8 macro:
 

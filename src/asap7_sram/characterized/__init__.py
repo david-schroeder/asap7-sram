@@ -17,11 +17,11 @@ from pathlib import Path
 
 import klayout.db as kdb
 
-from .. import macro_layout, tech, views
+from .. import config, macro_layout, tech, views
 from ..macro_layout import MacroLayout
 from ..macro_layout.assembly import Assembly
 from ..pex import tables
-from ..sim import assembled, characterize, models
+from ..sim import characterize, models
 from ..sim.path import OFFSET
 from ..verify import lvs
 from .jobs import Jobs
@@ -97,31 +97,28 @@ def describe(macro: views.Macro, c: characterize.Corner, r: dict) -> views.Macro
 
 
 def run(built: MacroLayout | Assembly, layout: kdb.Layout, log: Callable[[str], None] = print) -> Path:
-    """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. Finished
-    simulations are kept, see sim/ngspice.py. So a second call after an interruption, or after a change of the code that
-    leaves the circuits as they were, takes minutes."""
-    prints = fingerprint(built, layout)
-    nominal = assembled.blocks(built, layout)
-    jobs = Jobs(JOBS, log)
+    """Characterize the macro and write its file, which has every corner as soon as it is complete, TT first. This runs
+    the steps of steps.py and keeps their files in the build folder. After an interruption, a second call only does
+    the steps that are not finished. In these, and after a change of the code that leaves the circuits as they were,
+    finished simulations are not repeated either, see sim/ngspice.py."""
+    from .. import steps  # which needs this module
 
-    def start(rank: int, about: str) -> characterize.Start:
-        return lambda name, function, *arguments, urgent=False: jobs.submit(
-            (rank, not urgent), f"{about}, {name}", function, *arguments)
-
-    with ThreadPoolExecutor(1) as pool:  # both take some minutes for a large macro
-        high = pool.submit(assembled.blocks, built, layout, "high")
-        worst = characterize.survey(nominal, start(0, "survey"))
-    log(f"{worst}")
-    path, results, writing = file(built), {}, threading.Lock()
-    order = sorted(characterize.CORNERS, key=lambda c: c.process != "TT")
+    folder, prints = config.BUILD / "characterize" / built.cell.name, fingerprint(built, layout)
+    models, worst, path = folder / "models.pickle", folder / "worst.json", file(built)
+    jobs, writing = Jobs(JOBS, log), threading.Lock()
+    if not steps.belongs(models, prints):
+        steps.extract(built, layout, models)
+    if not steps.belongs(worst, prints):
+        steps.survey(models, worst, jobs, log)
+    order = sorted((c.process for c in characterize.CORNERS), key=lambda process: process != "TT")
+    parts = {process: folder / f"{process}.json" for process in order}
 
     def corner(rank: int) -> None:
-        c = order[rank]
-        result = _rounded(characterize.measure(nominal, high.result(), worst, c, start(rank, c.process)))
+        process = order[rank]
+        if not steps.belongs(parts[process], prints):
+            steps.corner(models, worst, process, parts[process], jobs, log, rank)
         with writing:
-            results[c.process] = {"conditions": asdict(c), **result}
-            path.write_text(_text({"fingerprint": prints, "corners": results}) + "\n")
-        log(f"{c.process} is complete")
+            steps.combine([part for part in parts.values() if steps.belongs(part, prints)], path)
 
     with ThreadPoolExecutor(len(order)) as pool:
         for done in [pool.submit(corner, rank) for rank in range(len(order))]:
@@ -133,18 +130,23 @@ def file(built: MacroLayout | Assembly) -> Path:
     return FOLDER / f"{built.cell.name}.json"
 
 
+def result(c: characterize.Corner, measured: dict) -> dict:
+    """What the file of the macro has of one corner, from what characterize.measure says."""
+    return {"conditions": asdict(c), **_rounded(measured)}
+
+
 def _rounded(x):
     if isinstance(x, dict):
         return {k: _rounded(v) for k, v in x.items()}
     return [_rounded(v) for v in x] if isinstance(x, list) else float(f"{x:.4g}")
 
 
-def _text(x, indent: int = 0) -> str:
+def text(x, indent: int = 0) -> str:
     """JSON with one line for each row of a table."""
     if not isinstance(x, dict) or not x:
         return json.dumps(x)
     pad = " " * (indent + 1)
-    lines = ",\n".join(f"{pad}{json.dumps(k)}: {_text(v, indent + 1)}" for k, v in x.items())
+    lines = ",\n".join(f"{pad}{json.dumps(k)}: {text(v, indent + 1)}" for k, v in x.items())
     return f"{{\n{lines}\n{' ' * indent}}}"
 
 
@@ -155,8 +157,12 @@ _CODE = ("pex/extract.py", "pex/process.py", "pex/reduce.py", "pex/tables.py", "
 
 
 def fingerprint(built: MacroLayout | Assembly, layout: kdb.Layout) -> dict[str, str]:
-    parts = {"layout": _shapes(layout, built.cell),
-             "transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
+    return {"layout": digest(_shapes(layout, built.cell)), **surroundings()}
+
+
+def surroundings() -> dict[str, str]:
+    """The fingerprint without the layout, which is the same for all macros."""
+    parts = {"transistor cards": "".join(models.cards(c.process).read_text() for c in characterize.CORNERS),
              "capacitance table": tables.RULES.read_text(), "sense amplifier offset": str(OFFSET)}
     parts |= {name: _code((FOLDER.parent / name).read_text()) for name in _CODE}
     return {part: digest(text) for part, text in parts.items()}
