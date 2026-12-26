@@ -82,8 +82,23 @@ CLK_JOINTS = 3  # M3 lines, 36 nm wide, from the pin for clk to its line, and be
 TRUNK, CLK_TRUNK, TRUNK_SPACE = 72, 432, 36
 
 
+class Turned:
+    """What has its corner (0, 0) at x and y, maybe mirrored left and right, `left`, and upside down, `lower`."""
+
+    def trans(self) -> kdb.Trans:
+        # klayout mirrors about the x axis first, then rotates
+        return kdb.Trans(2 if self.left else 0, self.left != self.lower, kdb.Vector(dbu(self.x), dbu(self.y)))
+
+    def rect(self, r: Rect) -> Rect:
+        """Where a rectangle of it is."""
+        x0, y0, x1, y1 = r
+        x0, x1 = (self.x - x1, self.x - x0) if self.left else (self.x + x0, self.x + x1)
+        y0, y1 = (self.y - y1, self.y - y0) if self.lower else (self.y + y0, self.y + y1)
+        return x0, y0, x1, y1
+
+
 @dataclass(frozen=True)
-class Placed:
+class Placed(Turned):
     """One of the arrays."""
     block: MacroLayout
     prefix: str  # of its nets in the macro
@@ -97,17 +112,6 @@ class Placed:
     bank: Bank | None = None
     row: int = 0  # of the arrays, from the bottom of the macro. Rows 0 and 1 share a channel, and so do 2 and 3
     masks: tuple[int, ...] = ()  # which mask bit of the macro each of its shared mask registers has
-
-    def trans(self) -> kdb.Trans:
-        # klayout mirrors about the x axis first, then rotates
-        return kdb.Trans(2 if self.left else 0, self.left != self.lower, kdb.Vector(dbu(self.x), dbu(self.y)))
-
-    def rect(self, r: Rect) -> Rect:
-        """A rectangle of the block in the macro."""
-        x0, y0, x1, y1 = r
-        x0, x1 = (self.x - x1, self.x - x0) if self.left else (self.x + x0, self.x + x1)
-        y0, y1 = (self.y - y1, self.y - y0) if self.lower else (self.y + y0, self.y + y1)
-        return x0, y0, x1, y1
 
     def net(self, name: str) -> str:
         """Name in the macro of one of the block's nets."""
@@ -610,7 +614,7 @@ def _join_supplies(c: Canvas, arrays: list[Placed]) -> None:
                 c.rect("m3", x0, y0, x1, above.rect(span)[1])
 
 
-def _open_top(block: MacroLayout) -> kdb.Region:
+def open_top(block: MacroLayout) -> kdb.Region:
     """Where an array has neither fins nor gates below its upper edge."""
     drawn = kdb.RecursiveShapeIterator(block.cell.layout(), block.cell,
                                        block.cell.layout().layer(*tech.LAYERS["boundary"]))
@@ -635,7 +639,7 @@ def _fill_gaps(c: Canvas, arrays: list[Placed], stack: _Stack, width: float) -> 
         gaps += region([(0, below.upper + first.height, width,
                          above.upper + edge if above.lower is None else above.lower - first.height)])
         # The cells and the column blocks end a little below the upper edge of an array
-        open_top = {a.block.cell.cell_index(): _open_top(a.block) for a in arrays}
+        empty = {a.block.cell.cell_index(): open_top(a.block) for a in arrays}
         for a in (a for a in arrays if a.row == 1 or a.row == 2 and a.lower):
-            gaps += open_top[a.block.cell.cell_index()].transformed(a.trans())
+            gaps += empty[a.block.cell.cell_index()].transformed(a.trans())
     fill(c, gaps.merged(), stack.channels[-1].upper + first.plan.origin[1])

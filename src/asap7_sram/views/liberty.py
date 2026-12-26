@@ -2,6 +2,8 @@
 
 Additions to those: clk has an internal_power for each kind of cycle if their energies are known, and limits for
 the time it is high and low."""
+import re
+
 from . import CYCLES, Macro, Table, check
 
 
@@ -82,8 +84,8 @@ def text(macro: Macro) -> str:
     cell = _group(f"cell({m.name})", f"area : {m.width * m.height / 1e6:.3f};", "interface_timing : true;",
                   *_group("memory()", "type : ram;", f"address_width : {m.address_bits};",
                           f"word_width : {m.bits};"),
-                  *clk, *out, *(line for name in m.data_inputs for line in data_input(name)),
-                  f"cell_leakage_power : {_num(p.leakage)};")
+                  *_copies(m, [*clk, *out, *(line for name in m.data_inputs for line in data_input(name))]),
+                  f"cell_leakage_power : {_num(p.leakage * m.copies)};")
 
     comment = "NOT A REAL MACRO, made up: " + m.made_up if m.made_up else m.note or "SRAM"
     library = _group(
@@ -112,6 +114,12 @@ def text(macro: Macro) -> str:
         *bus_type("DATA", m.bits), *bus_type("ADDRESS", m.address_bits),
         *(bus_type("MASK", m.signals["w_mask_in"][0]) if m.mask else ()), *cell)
     return "\n".join(["/*", *(f" * {line}" for line in m.header()), " */", *library, ""])
+
+
+def _copies(m: Macro, lines: list[str]) -> list[str]:
+    """The pins of every copy. Each has the same arcs, from its own clk."""
+    signal = re.compile(rf"\b({'|'.join(m.signals)})\b")
+    return [signal.sub(rf"{prefix}\1", line) if prefix else line for prefix in m.prefixes for line in lines]
 
 
 def _group(head: str, *body: str) -> list[str]:

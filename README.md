@@ -20,7 +20,8 @@ measured on silicon, and the PDK is a predictive one that nobody can manufacture
 | Possible sizes | 16 to 512 words of up to 288 bits, and 1024 or 2048 words of up to 72 bits. The number of words has to be a power of two. Other sizes are refused with a message |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 256 × 122: 43.1 × 35.8 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm, 64 × 66 with one for every 11 bits: 11.3 × 37.1 µm, 64 × 256: 23.8 × 72.1 µm. DRC clean, and LVS matches |
 | More words | 2 or 4 banks of 1 to 4 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 36.2 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.2 µm. DRC clean, and LVS matches |
-| Largest macros | 256 × 256: 44.8 × 72.9 µm, 2048 × 39: 72.7 × 47.5 µm. DRC clean, and LVS matches |
+| Largest macros | 256 × 256: 44.8 × 72.9 µm, 1024 × 72: 45.0 × 81.6 µm, 2048 × 39: 72.7 × 47.5 µm. DRC clean, and LVS matches |
+| Several memories in one macro | 2 to 16 equal and independent copies side by side, each with its own pins and its own clk, so that place and route keeps only one halo free around all. 4 × (64 × 8): 11.2 × 19.6 µm, 4 × (64 × 64): 44.9 × 35.4 µm. DRC clean, LVS matches, and OpenROAD reaches the pins between the copies, also with stripes of the power grid over them |
 | Clock to output | 211 ps at TT, 250 ps at SS, 183 ps at FF, 0.7 V; with `--rvt` 243, 291 and 208 ps |
 | The same for 256 words | 303 ps at TT, 356 ps at SS, 264 ps at FF for one array of 64 × 60, without the wires between the arrays; with `--rvt` 344, 408 and 296 ps |
 | The same for 512 words | 357 ps at TT, 422 ps at SS, 308 ps at FF for one array of 128 × 72; with `--rvt` 394, 470 and 338 ps |
@@ -52,7 +53,8 @@ asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
                                     # OpenROAD); --rvt for less leakage and a longer delay, --words 1024 for banks,
-                                    # --mask 9 for a write mask with one bit for every 9 bits of data
+                                    # --mask 9 for a write mask with one bit for every 9 bits of data,
+                                    # --copies 4 for four independent memories in one macro, --arrange 2x2 to say how
 asram characterize --words 256 --bits 23   # simulate a macro's timing and power, some hours for this one, needs 2 GB
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
@@ -153,7 +155,7 @@ in this design, because the flow found no place for them at 45 %.
 5. ~~First macro: 64 × 8, 4:1 column mux~~
 6. ~~LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts~~
 7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, ~~control logic for 128 rows
-   and for write masks~~, ~~a timing chosen by size~~, other column muxes
+   and for write masks~~, ~~a timing chosen by size~~, ~~several memories in one macro~~, other column muxes
 8. Several ports: ~~1R1W, 2R1W and 2R2W cells and arrays~~, then local sensing, control logic and views for them
 
 ## Limits of the checks

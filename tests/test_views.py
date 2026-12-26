@@ -28,8 +28,8 @@ def needs(*tools):
     return pytest.mark.skipif(bool(missing), reason=f"not on PATH: {', '.join(missing)}")
 
 
-def run(*cmd, cwd, stdin=None):
-    p = subprocess.run([str(c) for c in cmd], cwd=cwd, input=stdin, capture_output=True, text=True, timeout=100)
+def run(*cmd, cwd, stdin=None, timeout=100):
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
 
