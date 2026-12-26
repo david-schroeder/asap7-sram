@@ -195,12 +195,15 @@ def read_cdl(path: Path) -> dict[str, tuple[list[Mos], list[str]]]:
     return cells
 
 
-def _merge_folded_stacks(ckt: kdb.Circuit) -> None:
+def _merge_folded_stacks(ckt: kdb.Circuit, pins: set[str]) -> None:
     """Join internal nets that must sit at the same voltage because they connect to the same
     gates and nets through equally proportioned devices. A wide series stack drawn as several
-    legs then compares equal to the single stack in the netlist."""
+    legs then compares equal to the single stack in the netlist.
+
+    Nets named in `pins` are not internal, even if they drive no gate. In a netlist from a layout
+    only their names tell. Without that, an output cut off from half of its transistors would match."""
     def signature(net):
-        if net.pin_count() or net.subcircuit_pin_count():
+        if net.pin_count() or net.subcircuit_pin_count() or not pins.isdisjoint(net.name.split(",")):
             return None
         parts: dict[tuple, float] = {}
         for ref in net.each_terminal():
@@ -239,11 +242,12 @@ def compare(layout_nl: kdb.Netlist, ref: kdb.Netlist, pins: bool = True) -> Resu
     if not any(next(ckt.each_device(), None) for ckt in layout_nl.each_circuit()):
         return Result(False, layout_nl, ref, ["no devices found in the layout"])
     a, b = layout_nl.dup(), ref.dup()
+    outside = {pin.name() for ckt in ref.each_circuit() for pin in ckt.each_pin()}
     for nl in (a, b):
         nl.combine_devices()
         nl.purge()
         for ckt in nl.each_circuit():
-            _merge_folded_stacks(ckt)
+            _merge_folded_stacks(ckt, outside)
         nl.purge()
     ca, cb = (nl.circuit_by_name(next(iter(nl.each_circuit_top_down())).name) for nl in (a, b))
     log = _Log()
