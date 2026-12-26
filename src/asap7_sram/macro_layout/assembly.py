@@ -12,11 +12,12 @@ but the inputs and the supplies, and the wordlines stay short.
     +-------+-------+-------+-------+
 
 A write mask with a bit for every bit of data leaves with these. Mask bits that several bits share come in at the left
-edge like the other inputs, because two arrays can need the same one. Every array has a register of its own for them.
+edge like the other inputs, because several arrays can need the same one. Every array has a register of its own for
+them, and all arrays divide their bits among these in the same way, see `share`.
 
 The inputs are not buffered. A buffer for clk would add its delay to every read, and to the hold time of wd_in.
 
-More words than one array has go into 2 or 4 banks, see banks.py. A bank is one column of one or two arrays:
+More words than one array has go into 2 or 4 banks, see banks.py. A bank is one column of one to four arrays:
 
     +-------+-------+-------+-------+
     | array | cells | array | cells |    Nothing is mirrored left and right. All inputs come in at the left edge, wd_in
@@ -27,6 +28,19 @@ More words than one array has go into 2 or 4 banks, see banks.py. A bank is one 
     | array | cells | array | cells |    With 4 banks the inputs that pick the bank have two M4 lines side by side in
     |       |       |       |       |    the channel, because a gate more has to be through before clk rises.
     +-------+-------+-------+-------+
+
+What does not fit into two rows of arrays gets a second channel above, with one or two rows more:
+
+    +---+-------------------------------+
+    |   |  arrays                       |    M3 lines at the left edge, the trunk, join the inputs of both channels.
+    | t |------- second channel --------|    They are wide, because M3 of 18 nm has a high resistance, and the one for
+    | r |  arrays                       |    clk is the widest. With four rows the pins of these inputs are half way
+    | u +-------------------------------+    between the channels, so that clk gets to both at the same time. With three
+    | n |  arrays                       |    rows they are at the first channel, which has more arrays.
+    | k |------- first channel ---------|
+    |   |  arrays                       |    Bits still leave at the edges, across the trunk on M4. More arrays side by
+    +---+-------------------------------+    side would not do: M4 has no room for the bits of three arrays across a
+                                             fourth, and clk would take up to 32 ps to the last one instead of 12.
 
 Coordinates are nm. Blocks can only be mirrored or turned by 180 degrees, because gates have to stay vertical. The
 channel is as high as it needs to be for the fins and the M4 of both halves to be on the same grids.
@@ -48,18 +62,24 @@ from ..geom import Canvas, dbu
 from ..views import M4_TRACK, M4_WIDE, M4_WIDE_SPACE, M4_WIDTH, name as macro_name
 from . import MacroLayout, build as build_array, fill, reference as array_reference
 from .floorplan import CPP, CROSSING, LINES, Rect, Seat
-from .logic import CLOCKS, PIN_LENGTH
+from .logic import CLOCKS, PIN_LENGTH, Mask
 from .openroad import TRACK
 from .stdcells import SUPPLIES
 
-MOST_COLUMNS = 72  # of one array. More make the wordline too slow
+MOST_COLUMNS = 72  # of one array. More make the wordline too slow, and the timing in control.py ends there
 MOST_ROWS = 64, 128  # of one array: before a macro gets banks, and at all
-ABREAST = {1: 1, 2: 2, 4: 2, 8: 4}  # how many arrays are side by side, by their number
-CLK_WIDTH = {2: 120, 4: 120, 8: 312}  # least width of the line for clk
+LEAST_WORDS = 16  # the decoder needs 4 rows
+MOST_HIGH = 2, 4  # rows of arrays: with one channel, and at all
+ABREAST = {1: 1, 2: 2, 4: 2, 8: 4, 12: 4, 16: 4}  # how many arrays are side by side, by their number without banks
+CLK_WIDTH = {2: 120, 4: 120, 6: 312, 8: 312, 12: 312, 16: 312}  # least width of the line for clk, by all arrays
 GAP = CPP  # between arrays side by side, whose bitlines and other wires end at the edge
 _PAST = 20  # M4 past the middle of an M3 that ends it
+_PAST_WIDE = 11  # and past the edge of a via
 _END = 5  # M3 past a via
 CLK_JOINTS = 3  # M3 lines, 36 nm wide, from the pin for clk to its line, and between two lines of one input
+# The M3 lines that join two channels: their width, that for clk, and the space between them. M3 of 18 nm has 13 times
+# the resistance of 72 nm
+TRUNK, CLK_TRUNK, TRUNK_SPACE = 72, 432, 36
 
 
 @dataclass(frozen=True)
@@ -75,6 +95,8 @@ class Placed:
     bits: tuple[int | None, ...]  # which bit of the macro each of its bits is, None for a spare one
     mask: int | None = None  # how many bits of the macro share a mask bit
     bank: Bank | None = None
+    row: int = 0  # of the arrays, from the bottom of the macro. Rows 0 and 1 share a channel, and so do 2 and 3
+    masks: tuple[int, ...] = ()  # which mask bit of the macro each of its shared mask registers has
 
     def trans(self) -> kdb.Trans:
         # klayout mirrors about the x axis first, then rotates
@@ -90,16 +112,13 @@ class Placed:
     def net(self, name: str) -> str:
         """Name in the macro of one of the block's nets."""
         signal, _, index = name.rstrip("]").partition("[")
-        if signal == "w_mask_in":
-            bit = self.bits[int(index) * self.block.mask]
-            if bit is None:  # it does not matter for a spare one, but nothing may float
-                return "VSS" if self.mask == 1 else "w_mask_in[0]"
-            return f"w_mask_in[{bit // self.mask}]"
+        if signal == "w_mask_in" and self.mask != 1:
+            return f"w_mask_in[{self.masks[int(index)]}]"
         if signal in CROSSING:
             bit = self.bits[int(index)]
-            return f"{signal}[{bit}]" if bit is not None else "VSS" if signal == "wd_in" else self.prefix + name
+            return f"{signal}[{bit}]" if bit is not None else self.prefix + name if signal == "rd_out" else "VSS"
         if signal in LINES:  # also those of spare bits, whose gates in the last bank must not float
-            return f"{'lower' if self.lower else 'upper'}_{name}"
+            return f"{'lower' if self.lower else 'upper'}{'' if self.row < 2 else 2}_{name}"
         shared = signal in ("addr_in", "we_in", "ce_in", *CLOCKS, *SUPPLIES)
         return CLOCKS.get(name, name) if shared else self.prefix + name
 
@@ -116,6 +135,7 @@ class Assembly:
     pins: dict[str, tuple[Rect, ...]]  # M4 shapes of every pin of the macro
     shared: dict[str, dict[str, float]]  # um of each metal between the arrays or across one, by net
     mask: int | None = None  # how many bits share a bit of the write mask, or None without one
+    clk_lines: tuple[float, ...] = ()  # y of the line for clk in every channel
 
     @property
     def banks(self) -> int:
@@ -132,8 +152,9 @@ class Assembly:
 
     def to_clk(self, a: Placed) -> float:
         """um from the pin for clk to where an array takes it over."""
-        (_, y, _, _), (x0, y0, x1, y1) = self.pins["clk"][0], a.rect(a.block.pins["clk"][0])
-        return ((x0 + x1) / 2 + min(abs(y0 - y), abs(y1 - y))) / 1000
+        pin, line = self.pins["clk"][0][1], self.clk_lines[a.row // 2]
+        x0, y0, x1, y1 = a.rect(a.block.pins["clk"][0])
+        return ((x0 + x1) / 2 + abs(pin - line) + min(abs(y0 - line), abs(y1 - line))) / 1000
 
     def length(self, pin: str) -> float:
         """um from a bit's pin to its cells, all metals together. With banks, those of the last one."""
@@ -150,47 +171,73 @@ class Assembly:
         return max(um.values())
 
 
-def split(words: int, bits: int) -> tuple[int, int]:
+def share(groups: int, together: int, count: int) -> list[tuple[int, int]]:
+    """How to divide groups of `together` bits, which have one mask bit each, over `count` equal arrays: for every mask
+    register of an array the bits it gets, and how many arrays share a group there.
+
+    Each array gets as many whole groups as go evenly. Those left over are shared by 2 arrays each, then by 3 or 4 and
+    so on, or the last ones stay whole and some arrays have a spare group. Of all these ways the one with the fewest
+    bits per array counts, then the one with the fewest registers. For example 6 groups of 11 bits in 4 arrays are one
+    whole group and half of another in each, or 17 bits."""
+    ways, done, left = [], [], groups
+    for arrays in (n for n in range(1, count + 1) if count % n == 0):
+        part, places = (-(-together // arrays), arrays), count // arrays
+        ways.append(done + [part] * -(-left // places))
+        done = done + [part] * (left // places)
+        left %= places
+    return min(ways, key=lambda way: (sum(part for part, _ in way), len(way)))
+
+
+def _check(words: int, bits: int, mask: int | None) -> None:
+    """Raise ValueError for what no macro of any size can have."""
+    if words < LEAST_WORDS or words & (words - 1) or bits < 1:
+        raise ValueError(f"no macro has {words} words of {bits} bits. The number of words has to be a power of two, "
+                         f"and at least {LEAST_WORDS}")
+    if mask is not None and (mask < 1 or bits % mask):
+        raise ValueError(f"{bits} bits cannot share mask bits by {mask}")
+
+
+def split(words: int, bits: int, mask: int | None = None) -> tuple[int, int]:
     """How many banks a macro needs, and how many arrays each of them has. Banks are faster than taller arrays, which
-    are only for what does not fit into banks otherwise."""
-    for rows in MOST_ROWS:
-        number = 1
-        while words > MUX * rows * number:
-            number *= 2
-        if number > banks.MOST:
-            continue
-        for count in ABREAST if number == 1 else (1, 2):  # a bank is one column of arrays
-            if MUX * -(-bits // count) <= MOST_COLUMNS:
-                return number, count
-    raise ValueError(f"there is no way to split {words} words of {bits} bits over arrays of up to {MOST_ROWS[-1]} rows "
-                     f"and {MOST_COLUMNS} columns")
+    are only for what does not fit into banks otherwise. A second channel is only for what does not fit without."""
+    _check(words, bits, mask)
+    for high in MOST_HIGH:
+        for rows in MOST_ROWS:
+            number = 1
+            while words > MUX * rows * number:
+                number *= 2
+            if number > banks.MOST:
+                continue
+            for count in (n for n in ABREAST if n // ABREAST[n] <= high) if number == 1 else range(1, high + 1):
+                if MUX * sum(part for part, _ in share(bits // (mask or 1), mask or 1, count)) <= MOST_COLUMNS:
+                    return number, count
+    (_, rows), (*_, most), each = MOST_ROWS, ABREAST, MOST_COLUMNS // MUX
+    masked = f" with a mask bit for every {mask}" if mask else ""
+    raise ValueError(f"no macro has {words} words of {bits} bits{masked}. "
+                     f"Up to {MUX * rows} words can have {most * each} bits, and up to {MUX * rows * banks.MOST} words "
+                     f"{MOST_HIGH[-1] * each}, or a few less with some write masks")
 
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, timing: Timing | None = None,
           folder: Path | None = None, lvt: bool = True, count: int | None = None, number: int = 1,
           mask: int | None = None) -> MacroLayout | Assembly:
     """A macro of any size, out of `number` banks of `count` arrays, or without a count as `split` says. If the arrays
-    have more bits than asked for, some leave out their farthest one, or all that share the farthest mask bit. `mask`
-    is how many bits share one, or None without a mask. `timing` is by default what the size of the arrays needs."""
+    have more bits than asked for, some leave out a few. `mask` is how many bits share a bit of the write mask, or None
+    without one. `timing` is by default what the size of the arrays needs."""
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
             return build(layout, bitcell, words, bits, timing, Path(tmp), lvt, count, number, mask)
+    _check(words, bits, mask)
     if count is None:
-        number, count = split(words, bits)
-    if words % (MUX * number) or bits < 1:
-        raise ValueError(f"no macro has {words} words of {bits} bits")
-    least = each = -(-bits // count)
-    if mask and mask <= each:
-        each = mask * -(-each // mask)
-    if mask and (bits % mask or each % mask and (mask % each or bits != count * each) or each == 1 < mask
-                 or each > least and MUX * each > MOST_COLUMNS):
-        raise ValueError(f"{bits} bits in {count} arrays cannot share mask bits by {mask}")
+        number, count = split(words, bits, mask)
+    if count not in (range(1, MOST_HIGH[-1] + 1) if number in (2, 4) else ABREAST if number == 1 else ()):
+        raise ValueError(f"there is no floorplan for {number} banks of {count} arrays")
+    pattern = share(bits // (mask or 1), mask or 1, count)
+    each = sum(part for part, _ in pattern)
     rows, cols = words // MUX // number, MUX * each
     timing = timing or default_timing(rows, cols)
     name = macro_name(words, bits, mask)
     if number > 1:
-        if number not in (2, 4) or count > 2:
-            raise ValueError(f"there is no floorplan for {number} banks of {count} arrays")
         kinds = {f"bank{k}": (Seat.EDGE, Bank(k, number)) for k in range(number)}
     elif count == 1:
         return build_array(layout, bitcell, rows, cols, timing, name, folder, lvt, mask=mask)
@@ -198,6 +245,11 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, tim
         kinds = {s.name.lower(): (s, None)
                  for s in ((Seat.EDGE,) if ABREAST[count] == 2 else (Seat.CROSSED, Seat.INNER))}
 
+    registers: Mask = mask
+    if mask and mask > 1:
+        registers = tuple(part for part, _ in pattern)
+        if len({*registers}) == 1 < registers[0]:
+            registers = registers[0]
     blocks: dict[str, MacroLayout] = {}
     while len(blocks) < len(kinds) or len({b.bottom_rows for b in blocks.values()}) > 1:  # all have to be as tall
         least = max((b.bottom_rows for b in blocks.values()), default=1)
@@ -206,8 +258,8 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, tim
             layout.delete_cell(blocks[kind].cell.cell_index())
         seat, bank = kinds[kind]
         blocks[kind] = build_array(layout, bitcell, rows, cols, timing, f"{name}_{kind}", folder / kind, lvt, seat,
-                                   least, mask and min(mask, each), bank)
-    return _assemble(layout, name, words, bits, blocks, kinds, count, number, mask)
+                                   least, registers, bank)
+    return _assemble(layout, name, words, bits, blocks, kinds, count, number, mask, pattern)
 
 
 def reference(built: MacroLayout | Assembly, bitcell: type[Bitcell]) -> tuple[list, list[str]]:
@@ -237,8 +289,8 @@ def summary(built: MacroLayout | Assembly) -> str:
 
 @dataclass(frozen=True)
 class _Channel:
-    """The wires between the two halves of a macro, or below its only one."""
-    lower: float  # y of the lower arrays' corner (0, 0), or 0 without them
+    """The wires between two rows of arrays, or below a single one."""
+    lower: float | None  # y of the lower arrays' corner (0, 0), if there are any
     upper: float  # y of the upper arrays'
     lines: dict[str, tuple[float, float]]  # y0, y1 of every input's M4, see _wires
     clk_pin: tuple[float, float]  # y0, y1
@@ -248,7 +300,7 @@ class _Channel:
              masks: tuple[list[str], ...] = ()) -> "_Channel":
         """`masks` are the shared mask bits: those of the lower arrays only, of both halves, and of the upper ones
         only. In this order the M3 lines of two that go to the same x in opposite arrays do not meet."""
-        y = lower = 0.0
+        y, lower = 0.0, None
         if halves == 2:
             # turned upside down, a track is half a pitch higher
             lower = M4_TRACK * math.ceil((block.height - M4_WIDTH) / M4_TRACK) + M4_WIDTH
@@ -276,6 +328,51 @@ class _Channel:
         pin = clk + width + M4_WIDE_SPACE
         return cls(lower, upper, {**lines, "clk": (clk, clk + width)}, (pin, pin + M4_WIDTH))
 
+    def up(self, dy: float) -> "_Channel":
+        """The same farther up."""
+        (a, b), lines = self.clk_pin, {net: (y0 + dy, y1 + dy) for net, (y0, y1) in self.lines.items()}
+        return _Channel(None if self.lower is None else self.lower + dy, self.upper + dy, lines, (a + dy, b + dy))
+
+
+@dataclass(frozen=True)
+class _Stack:
+    """All channels, and the lines at the left edge that join two of them."""
+    channels: tuple[_Channel, ...]
+    trunk: dict[str, tuple[float, float]]  # x0, x1 of the M3 of every input that both channels have
+    pins: dict[str, tuple[float, float]]  # y0, y1 of the M4 on which these inputs come in
+    left: float  # x where the arrays start
+
+    @classmethod
+    def make(cls, block: MacroLayout, high: int, clk_width: float, number: int, masks: list[set[str]]) -> "_Stack":
+        """`masks` are the shared mask bits that each of the `high` rows of arrays needs."""
+        channels = []
+        for row in range(0, high, 2):
+            lower, upper = masks[row:row + 2] if row + 1 < high else (set(), masks[row])
+            order = tuple(map(sorted, (lower - upper, lower & upper, upper - lower)))
+            channels.append(_Channel.make(block, min(high - row, 2), clk_width, number, order))
+        if len(channels) == 1:
+            return cls(tuple(channels), {}, {}, 0.0)
+        first, second = channels
+        # Inputs that have two lines are the most urgent ones, and come right after clk
+        nets = sorted((n for n in first.lines if n in second.lines),
+                      key=lambda n: (n != "clk", len(_wires(first.lines[n])) == 1))
+        trunk, x = {}, TRUNK_SPACE
+        for net in nets:
+            trunk[net] = x, x + (CLK_TRUNK if net == "clk" else TRUNK)
+            x = trunk[net][1] + TRUNK_SPACE
+        top = first.upper + block.height
+        if second.lower is None:  # the first channel has more arrays, so the pins are there
+            pins = {net: first.clk_pin if net == "clk" else _wires(first.lines[net])[0] for net in nets}
+            end = top + M4_WIDE_SPACE - M4_TRACK
+        else:  # half way between both, with as much space to the supplies as in a channel
+            y = M4_TRACK * math.ceil((top + M4_WIDE_SPACE) / M4_TRACK)
+            pins = {net: (y + 2 * M4_TRACK * i, y + 2 * M4_TRACK * i + M4_WIDTH) for i, net in enumerate(nets)}
+            end = pins[nets[-1]][1] + M4_WIDE_SPACE
+        dy = M4_TRACK * math.ceil(end / M4_TRACK)
+        while (second.upper + dy - first.upper) % tech.FIN_PITCH:
+            dy += M4_TRACK
+        return cls((first, second.up(dy)), trunk, pins, CPP * math.ceil(x / CPP))
+
 
 def _wires(line: tuple[float, float]) -> list[tuple[float, float]]:
     """The M4 of an input: one wire, or two on neighbouring tracks."""
@@ -284,24 +381,26 @@ def _wires(line: tuple[float, float]) -> list[tuple[float, float]]:
 
 
 def _assemble(layout: kdb.Layout, name: str, words: int, bits: int, blocks: dict[str, MacroLayout],
-              kinds: dict[str, tuple[Seat, Bank | None]], count: int, number: int, mask: int | None) -> Assembly:
-    halves = count if number > 1 else count // ABREAST[count]
-    sizes = next(iter(blocks.values())), halves, CLK_WIDTH[number * count], number
-    channel = _Channel.make(*sizes)
-    arrays = _place(blocks, kinds, count, number, bits, channel, mask)
+              kinds: dict[str, tuple[Seat, Bank | None]], count: int, number: int, mask: int | None,
+              pattern: list[tuple[int, int]]) -> Assembly:
+    high = count if number > 1 else count // ABREAST[count]
+
+    def arrange(masks: list[set[str]]) -> tuple[_Stack, list[Placed]]:
+        stack = _Stack.make(next(iter(blocks.values())), high, CLK_WIDTH[number * count], number, masks)
+        return stack, _number(_place(blocks, kinds, high, stack, mask), pattern, bits, mask)
+
+    stack, arrays = arrange([set()] * high)
     if mask and mask > 1:
-        lower, upper = ({a.net(n) for a in arrays if a.lower == half for n in a.block.pins if n.startswith("w_mask")}
-                        for half in (True, False))
-        channel = _Channel.make(*sizes, tuple(map(sorted, (lower - upper, lower & upper, upper - lower))))
-        arrays = _place(blocks, kinds, count, number, bits, channel, mask)
+        stack, arrays = arrange([{f"w_mask_in[{m}]" for a in arrays if a.row == row for m in a.masks}
+                                 for row in range(high)])
     width = max(a.rect((0, 0, a.block.width, 0))[2] for a in arrays)
-    height = channel.upper + arrays[0].block.height
+    height = stack.channels[-1].upper + arrays[0].block.height
     c = Canvas(layout, name)
     for a in arrays:
         c.cell.insert(kdb.CellInstArray(a.block.cell.cell_index(), a.trans()))
         _copy_labels(c, a)
     pins, shared = (_wire_banks if arrays[0].bank else _wire_bits)(c, arrays, width)
-    more = _wire_inputs(c, arrays, channel)
+    more = _wire_inputs(c, arrays, stack)
     pins |= more[0]
     for net, ((x0, y0, x1, y1),) in pins.items():
         c.label("m4", (x0 + x1) / 2, (y0 + y1) / 2, net)
@@ -310,9 +409,11 @@ def _assemble(layout: kdb.Layout, name: str, words: int, bits: int, blocks: dict
         pins[net] = tuple((0, y0, width, y1) for y0, y1 in sorted(straps))
         for rect in pins[net]:
             c.rect("m4", *rect)
-    _fill_gaps(c, arrays, channel, width)
+    _join_supplies(c, arrays)
+    _fill_gaps(c, arrays, stack, width)
     c.rect("boundary", 0, 0, width, height)
-    return Assembly(c.cell, words, bits, width, height, tuple(arrays), pins, {**shared, **more[1]}, mask)
+    clk = tuple(channel.lines["clk"][0] for channel in stack.channels) if stack.trunk else (pins["clk"][0][1],)
+    return Assembly(c.cell, words, bits, width, height, tuple(arrays), pins, {**shared, **more[1]}, mask, clk)
 
 
 def _copy_labels(c: Canvas, a: Placed) -> None:
@@ -326,29 +427,54 @@ def _copy_labels(c: Canvas, a: Placed) -> None:
                 c.label(metal, *a.rect((x, y, x, y))[:2], net)
 
 
-def _place(blocks: dict[str, MacroLayout], kinds: dict[str, tuple[Seat, Bank | None]], count: int, number: int,
-           bits: int, channel: _Channel, mask: int | None) -> list[Placed]:
-    """All arrays, from the lower left. Bits count up along the left edge of the macro, then along the right one."""
-    if number > 1:
+def _place(blocks: dict[str, MacroLayout], kinds: dict[str, tuple[Seat, Bank | None]], high: int, stack: _Stack,
+           mask: int | None) -> list[Placed]:
+    """All arrays, row by row from the lower left, without their bits."""
+    if next(iter(kinds.values()))[1]:
         columns = list(kinds)
     else:
-        columns = ["edge"] * 2 if ABREAST[count] == 2 else ["crossed", "inner", "inner", "crossed"]
-    out, shares = [], []  # an array's share of every word, by number. All banks have the same ones
-    for k in range(count * number):
-        half, column = divmod(k, len(columns))
-        block, (seat, bank) = blocks[columns[column]], kinds[columns[column]]
-        left, lower = not bank and column < len(columns) / 2, bool(channel.lower) and half == 0
-        x = (block.width + GAP) * column + block.width * left
-        out.append(Placed(block, f"a{k}_", seat, x, channel.lower if lower else channel.upper, left, lower, (), mask,
-                          bank))
-        shares.append(half if bank else k)
-    each, together = out[0].block.bits, out[0].block.mask or 1
-    spare = (count * each - bits) // together  # at most one per share, or one mask bit's
-    signal = "wd_in" if number > 1 else "rd_out"
-    at = {(share, i): (not a.left, a.rect(a.block.pins[f"{signal}[{i}]"][0])[1])
-          for share, a in zip(shares, out) for i in range(each - together * (share >= count - spare))}
-    order = {b: n for n, b in enumerate(sorted(at, key=at.get))}
-    return [replace(a, bits=tuple(order.get((share, i)) for i in range(each))) for share, a in zip(shares, out)]
+        columns = ["edge"] * 2 if "edge" in kinds else ["crossed", "inner", "inner", "crossed"]
+    out = []
+    for row in range(high):
+        channel, lower = stack.channels[row // 2], row % 2 == 0 and row + 1 < high
+        for column, kind in enumerate(columns):
+            block, (seat, bank) = blocks[kind], kinds[kind]
+            left = not bank and column < len(columns) / 2
+            x = stack.left + (block.width + GAP) * column + block.width * left
+            y = channel.lower if lower else channel.upper
+            out.append(Placed(block, f"a{len(out)}_", seat, x, y, left, lower, (), mask, bank, row))
+    return out
+
+
+def _number(arrays: list[Placed], pattern: list[tuple[int, int]], bits: int, mask: int | None) -> list[Placed]:
+    """The arrays with the bits of the macro that they have. `pattern` comes from `share`. Groups of bits with the same
+    mask bit, or single bits, count up along the left edge of the macro, then along the right one."""
+    first = [a for a in arrays if not a.bank or a.bank.index == 0]  # all banks have the same ones
+    signal, together = "wd_in" if first[0].bank else "rd_out", mask or 1
+
+    def at(place: tuple[int, int]) -> tuple[bool, float]:
+        a = first[place[0]]
+        return not a.left, a.rect(a.block.pins[f"{signal}[{place[1]}]"][0])[1]
+
+    # Arrays that share a group are neighbours, so few channels need its mask bit
+    along, places, register_of, start = sorted(range(len(first)), key=lambda k: at((k, 0))), [], {}, 0
+    for register, (part, sharing) in enumerate(pattern):
+        order = along if sharing > 1 else range(len(first))
+        for k in range(0, len(first), sharing):
+            register_of |= {(j, register): len(places) for j in order[k:k + sharing]}
+            places.append(sorted(((j, i) for j in order[k:k + sharing] for i in range(start, start + part)), key=at))
+        start += part
+    used = places[:bits // together]
+    number = {k: n for n, k in enumerate(sorted(range(len(used)), key=lambda k: at(used[k][0])))}
+    bit = {place: number[k] * together + i for k, group in enumerate(used) for i, place in enumerate(group[:together])}
+    # A register without any bits gets the mask bit of the one before, because nothing may float
+    masks = {key: number[min(k, len(used) - 1)] for key, k in register_of.items()} if together > 1 else {}
+    out = []
+    for k, a in enumerate(arrays):
+        k = a.row if a.bank else k
+        out.append(replace(a, bits=tuple(bit.get((k, i)) for i in range(start)),
+                           masks=tuple(masks[k, r] for r in range(len(pattern)) if masks)))
+    return out
 
 
 Pins = dict[str, tuple[Rect, ...]]
@@ -369,10 +495,9 @@ def _wire_bits(c: Canvas, arrays: list[Placed], width: float) -> tuple[Pins, Len
                     c.rect("v3", *a.rect((strap.x - strap.width / 2, pin[1], strap.x + strap.width / 2, pin[3])))
                 if bit is None:
                     continue
-                _, y0, _, y1 = a.rect(pin)
+                x0, y0, x1, y1 = a.rect(pin)
                 pins[net] = ((0, y0, PIN_LENGTH, y1) if a.left else (width - PIN_LENGTH, y0, width, y1),)
-                if a.seat is Seat.INNER:
-                    across = a.block.width + GAP
+                if across := x0 if a.left else width - x1:  # another array, or the trunk
                     c.rect("m4", *((0, y0, across, y1) if a.left else (width - across, y0, width, y1)))
                     shared[net] = {"m4": across / 1000}
     return pins, shared
@@ -405,65 +530,112 @@ def _wire_banks(c: Canvas, arrays: list[Placed], width: float) -> tuple[Pins, Le
     return pins, shared
 
 
-def _wire_inputs(c: Canvas, arrays: list[Placed], channel: _Channel) -> tuple[Pins, Lengths]:
-    """One line on M4 per input, with M3 from there to every array. Opposite arrays have their pins at the same x."""
-    drops: dict[str, dict[float, set[bool]]] = {}  # by net, middle of each M3 and in which halves, lower or not
-    for a in arrays:
-        for name in a.block.pins:
-            net = a.net(name)
-            if name in CLOCKS or net in channel.lines:
-                x0, _, x1, _ = a.rect(a.block.pins[name][0])
-                drops.setdefault(net, {}).setdefault((x0 + x1) / 2, set()).add(a.lower)
+def _wire_inputs(c: Canvas, arrays: list[Placed], stack: _Stack) -> tuple[Pins, Lengths]:
+    """One line on M4 per input in every channel, with M3 from there to every array. Opposite arrays have their pins at
+    the same x. With two channels M3 at the left edge joins the lines of the same input."""
     pins, shared = {}, {}
-    for net, xs in drops.items():
-        y0, y1 = channel.lines[net]
-        wires, length = _wires((y0, y1)), 0
-        for x, halves in xs.items():
-            bottom = channel.lower if True in halves else y0 - _END
-            top = channel.upper if False in halves else y1 + _END
-            c.rect("m3", x - 9, bottom, x + 9, top)
-            for a, b in wires:
-                c.rect("v3", x - 9, a, x + 9, b)
-            length += top - bottom
-        shared[net] = {"m3": length / 1000, "m4": len(wires) * max(xs) / 1000}
-        start = 0.0
-        # M3 near the pin that is not in the way of anything
-        taken = [*(x for all_x in drops.values() for x in all_x),
+    for k, channel in enumerate(stack.channels):
+        drops: dict[str, dict[float, set[bool]]] = {}  # by net, middle of each M3 and in which halves, lower or not
+        for a in (a for a in arrays if a.row // 2 == k):
+            for name in a.block.pins:
+                net = a.net(name)
+                if name in CLOCKS or net in channel.lines:
+                    x0, _, x1, _ = a.rect(a.block.pins[name][0])
+                    drops.setdefault(net, {}).setdefault((x0 + x1) / 2, set()).add(a.lower)
+        # M3 near the pins that is not in the way of anything
+        taken = [*(x for xs in drops.values() for x in xs),
                  *(a.rect((s.x, 0, s.x, 0))[0] for a in arrays for s in a.block.plan.straps)]
         joints = [x for x in range(4 * TRACK, 40 * TRACK, 2 * TRACK)
                   if all(abs(x - t) >= 1.5 * TRACK for t in taken)][:CLK_JOINTS]
-        if len(wires) == 2:
-            for x in joints:
-                c.rect("m3", x - TRACK / 2, y0 - _END, x + TRACK / 2, y1 + _END)
+        for net, xs in drops.items():
+            y0, y1 = channel.lines[net]
+            wires, length, start = _wires((y0, y1)), 0, 0.0
+            for x, halves in xs.items():
+                bottom = channel.lower if True in halves else y0 - _END
+                top = channel.upper if False in halves else y1 + _END
+                c.rect("m3", x - 9, bottom, x + 9, top)
                 for a, b in wires:
-                    c.rect("v3", x - TRACK / 2, a, x + TRACK / 2, b)
-        if net == "clk":
-            # M4 cannot change its width, so the pin is a wire of its own, and short M3 lines join the two
-            top0, top1 = channel.clk_pin
-            for x in joints:
-                c.rect("m3", x - TRACK / 2, y0 - _END, x + TRACK / 2, top1 + _END)
-                for a, b in ((y0, y1), (top0, top1)):
-                    c.rect("v3", x - TRACK / 2, a, x + TRACK / 2, b)
-            start = min(joints[0], *xs) - 2 * _PAST
-            c.rect("m4", 0, top0, joints[-1] + 2 * _PAST, top1)
-        for a, b in wires:
-            c.rect("m4", start, a, max(xs) + _PAST, b)
-        y0, y1 = channel.clk_pin if net == "clk" else wires[0]
-        pins[net] = ((0, y0, PIN_LENGTH, y1),)
+                    c.rect("v3", x - 9, a, x + 9, b)
+                length += top - bottom
+            if net in stack.trunk:
+                start = stack.trunk[net][0] - _PAST_WIDE
+            elif net == "clk":
+                # M4 cannot change its width, so the pin is a wire of its own, and short M3 lines join the two
+                _join(c, joints, [(y0, y1), channel.clk_pin])
+                start = min(joints[0], *xs) - 2 * _PAST
+                c.rect("m4", 0, channel.clk_pin[0], joints[-1] + 2 * _PAST, channel.clk_pin[1])
+            elif len(wires) == 2:
+                _join(c, joints, wires)
+            for a, b in wires:
+                c.rect("m4", start, a, max(xs) + _PAST, b)
+            if net not in stack.trunk:
+                y0, y1 = channel.clk_pin if net == "clk" else wires[0]
+                pins[net] = ((0, y0, PIN_LENGTH, y1),)
+            um = shared.setdefault(net, {"m3": 0, "m4": 0})
+            um["m3"] += length / 1000
+            um["m4"] += len(wires) * (max(xs) - start) / 1000
+
+    for net, (x0, x1) in stack.trunk.items():
+        pin = stack.pins[net]
+        wires = sorted({pin, *(w for channel in stack.channels for w in _wires(channel.lines[net]))})
+        c.rect("m3", x0, wires[0][0] - _END, x1, wires[-1][1] + _END)
+        for y0, y1 in wires:
+            for x in range(x0, x1, 2 * TRACK):
+                c.rect("v3", x, y0, x + TRACK, y1)
+        c.rect("m4", 0, pin[0], x1 + _PAST_WIDE, pin[1])
+        pins[net] = ((0, pin[0], PIN_LENGTH, pin[1]),)
+        shared[net]["m3"] += (wires[-1][1] - wires[0][0]) / 1000
+        shared[net]["m4"] += x1 / 1000
     return pins, shared
 
 
-def _fill_gaps(c: Canvas, arrays: list[Placed], channel: _Channel, width: float) -> None:
-    """Fins and gates between the arrays, and the supplies of both halves through the channel."""
-    first = arrays[0].block
-    plan, edge = first.plan, first.plan.cell_rows[0].y
-    top = first.height + tech.FIN_W / 2  # the edge of an array is on a fin
-    gaps = [a.rect((-GAP, edge, 0, top)) for a in arrays if a.x > 0]
-    if channel.lower:
-        gaps.append((0, channel.lower - edge, width, channel.upper + edge))
+def _join(c: Canvas, joints: list[int], wires: list[tuple[float, float]]) -> None:
+    """M3 at every x of `joints` between two wires on M4, given as (y0, y1)."""
+    for x in joints:
+        c.rect("m3", x - TRACK / 2, wires[0][0] - _END, x + TRACK / 2, wires[-1][1] + _END)
+        for y0, y1 in wires:
+            c.rect("v3", x - TRACK / 2, y0, x + TRACK / 2, y1)
+
+
+def _join_supplies(c: Canvas, arrays: list[Placed]) -> None:
+    """The M3 straps of every array go on to those of the array above it."""
+    for a in arrays:
+        above = next((b for b in arrays if b.row == a.row + 1 and b.x == a.x), None)
+        plan = a.block.plan
         lowest = min(s.y0 for s in plan.straps)
-        for a in (a for a in arrays if a.lower):
-            for s in (s for s in a.block.plan.straps if s.y0 == lowest):
-                x0, y0, x1, _ = a.rect((s.x - s.width / 2, 0, s.x + s.width / 2, lowest))
-                c.rect("m3", x0, y0, x1, channel.upper + lowest)
-    fill(c, kdb.Region([kdb.Box(*map(dbu, r)) for r in gaps]), channel.upper + plan.origin[1])
+        for s in plan.straps if above else ():
+            if s.y0 == lowest and (a.lower or s.y1 == plan.height):
+                span = s.x - s.width / 2, lowest, s.x + s.width / 2, plan.height
+                x0, _, x1, y0 = a.rect(span)
+                c.rect("m3", x0, y0, x1, above.rect(span)[1])
+
+
+def _open_top(block: MacroLayout) -> kdb.Region:
+    """Where an array has neither fins nor gates below its upper edge."""
+    drawn = kdb.RecursiveShapeIterator(block.cell.layout(), block.cell,
+                                       block.cell.layout().layer(*tech.LAYERS["boundary"]))
+    drawn.min_depth = 1  # without the outline of the array itself
+    top = kdb.Box(0, dbu(block.plan.cell_rows[-1].y), dbu(block.width), dbu(block.height))
+    return kdb.Region(top) - kdb.Region(drawn)
+
+
+def _fill_gaps(c: Canvas, arrays: list[Placed], stack: _Stack, width: float) -> None:
+    """Fins and gates in the channels, between two of them, and beside the arrays."""
+    first = arrays[0].block
+    edge, top = first.plan.cell_rows[0].y, first.height + tech.FIN_W / 2  # the edge of an array is on a fin
+
+    def region(rects) -> kdb.Region:
+        return kdb.Region([kdb.Box(*map(dbu, r)) for r in rects])
+
+    drawn = [a.rect((0, edge, a.block.width, top)) for a in arrays]
+    gaps = region((0, y0, width, y1) for _, y0, _, y1 in drawn) - region(drawn)
+    gaps += region((0, ch.lower - edge, width, ch.upper + edge) for ch in stack.channels if ch.lower is not None)
+    if len(stack.channels) > 1:
+        below, above = stack.channels
+        gaps += region([(0, below.upper + first.height, width,
+                         above.upper + edge if above.lower is None else above.lower - first.height)])
+        # The cells and the column blocks end a little below the upper edge of an array
+        open_top = {a.block.cell.cell_index(): _open_top(a.block) for a in arrays}
+        for a in (a for a in arrays if a.row == 1 or a.row == 2 and a.lower):
+            gaps += open_top[a.block.cell.cell_index()].transformed(a.trans())
+    fill(c, gaps.merged(), stack.channels[-1].upper + first.plan.origin[1])

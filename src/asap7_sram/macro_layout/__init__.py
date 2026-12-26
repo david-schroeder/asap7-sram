@@ -57,7 +57,7 @@ class MacroLayout:
     joints: dict[str, tuple[str, Rect]]  # metal and rectangle by which each line of the data path is continued
     routes: dict[str, Wire]
     fill: float  # share of the cell rows' width that standard cells take, taps and fillers not counted
-    mask: int | None = None  # how many bits share a bit of the write mask, or None without one
+    mask: logic.Mask = None  # how many bits share a bit of the write mask
 
     @property
     def words(self) -> int:
@@ -95,23 +95,22 @@ class MacroLayout:
 
 def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timing: Timing | None = None,
           name: str | None = None, folder: Path | None = None, lvt: bool = True, seat: Seat | None = None,
-          bottom_rows: int = 1, mask: int | None = None, bank: Bank | None = None) -> MacroLayout:
+          bottom_rows: int = 1, mask: logic.Mask = None, bank: Bank | None = None) -> MacroLayout:
     """One array with rows * 4 words of cols / 4 bits: a macro, or with a `seat` a part of a larger one. `folder` keeps
     the files of OpenROAD, `lvt` puts LVT cells on the critical path, `bottom_rows` is the least number of cell
-    rows below the wordline drivers, `mask` how many bits share a bit of the write mask, if there is one, and `bank`
+    rows below the wordline drivers, `mask` how many bits share a bit of the write mask, see logic.Mask, and `bank`
     tells which words of a larger macro it has, if not all."""
     if folder is None:
         with tempfile.TemporaryDirectory() as tmp:
             return build(layout, bitcell, rows, cols, timing, name, Path(tmp), lvt, seat, bottom_rows, mask, bank)
     bits = cols // MUX
-    if mask and bits % mask:
+    if mask and (sum(mask) != bits if isinstance(mask, tuple) else bits % mask):
         raise ValueError(f"{bits} bits cannot share mask bits by {mask}")
     folder.mkdir(parents=True, exist_ok=True)
     datapath = (layout.cell(f"datapath_{rows}x{cols}{'_masked' if mask else ''}")
                 or macro.datapath(layout, bitcell, rows, cols, bool(mask)))
     parts = logic.parts(rows, bits, timing or default_timing(rows, cols), lvt, mask, bank)
     cells = {k: v for part in parts for k, v in part.cells().items()}
-    needed = sum(stdcells.cell(c).width for c in parts[0].cells().values())
     most = FILL if rows < 64 else FILL_64 if seat else FILL_64_ALONE if rows < 128 else FILL_128_ALONE
 
     failed = []
@@ -133,6 +132,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
                 y = plan.cell_rows[k].y
                 if any(rect[1] < y + ROW and rect[3] > y for rect in ends):
                     free[k] += LANE
+        needed = sum(stdcells.cell(c).width for name, c in cells.items() if name not in sites)
         if needed > most * sum(plan.cell_rows[k].x1 - x for k, x in free.items()):
             continue
         for net, pin in logic.macro_pins(plan, parts, nets, sites, seat, bank).items():
@@ -251,7 +251,7 @@ def _supplies(plan: Floorplan) -> Iterator[tuple[str, str, Rect]]:
                 yield net, "v3", (x0, y0, x1, y1)
 
 
-def _place_datapath(c: Canvas, datapath: kdb.Cell, plan: Floorplan, mask: int | None) -> None:
+def _place_datapath(c: Canvas, datapath: kdb.Cell, plan: Floorplan, mask: logic.Mask) -> None:
     trans = kdb.Trans(kdb.Vector(*map(dbu, plan.origin)))
     c.cell.insert(kdb.CellInstArray(datapath.cell_index(), trans))
     for metal in ("m1", "m2", "m3", "m4"):  # LVS reads the labels of the top cell only

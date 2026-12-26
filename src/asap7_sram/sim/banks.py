@@ -4,11 +4,13 @@ and the wires between the banks.
 What is modelled besides access.py
   * clk, ce_in, we_in, addr_in and wd_in come from the left edge, each on an M4 line past all banks. The lines that
     pick one of 4 banks are double, and the one for clk is 312 nm wide.
+  * With `trunk`, the wide M3 lines at the left edge between the pins and a channel, which a macro of 3 or 4 arrays per
+    bank has. Its two channels do not see each other's loads as long as the pins are driven well.
   * The lines of each bank and bit to the gate in the last bank.
   * With `full`, only these banks have an array. The others do not drive anything, and the last one still has its
     output gates. That is enough for the delay of one bank, and saves most of the time.
 
-What is not: a second array per bank, which only loads clk and the inputs, and coupling between lines.
+What is not: the other arrays of a bank, which only load clk and the inputs, and coupling between lines.
 """
 import re
 from dataclasses import dataclass, replace
@@ -24,6 +26,7 @@ from .access import HOLD, KEPT, ROUTED, SETUP, SLEW, START, TAIL, Op
 
 SECTIONS = 3  # of the wire model per array that a line passes
 CLK_WIDTH = 312  # nm
+TRUNK, CLK_TRUNK = 72, 432  # nm, widths of the M3 between two channels, as in macro_layout/assembly.py
 OFF_INPUT = 0.7  # fF of the AOI21x1 on `off` in every bit slice that is not modelled
 INPUT = 2.0  # fF that an array puts on ce, we and every address bit, and
 CLK_INPUT = 12.0  # on clk
@@ -88,13 +91,18 @@ def _data(bits: tuple[int, ...], mask: int | None) -> list[str]:
     return [*(f"wd{b}" for b in bits), *(f"mask{j}" for j in sorted({b // mask for b in bits} if mask else ()))]
 
 
-def _input_wires(d: access._Deck, inputs: list[str], count: int, level: str, pitch: float) -> None:
-    """From each pin past all banks. Bank k is at the node with _k at the end."""
+def _input_wires(d: access._Deck, inputs: list[str], count: int, level: str, pitch: float, trunk: float,
+                 mask: int | None = None) -> None:
+    """From each pin past all banks. Bank k is at the node with _k at the end. What belongs to a single bit comes in
+    beside its array and not through the trunk."""
     ohm, m4 = {w: per_um(process(level).m4, w) for w in (24, CLK_WIDTH)}, ROUTED[level]
     upper = [f"addr{i}" for i in _upper(inputs, count)]
     for name in inputs:
         tracks = 2 if count > 2 and name in ("ce", *upper) else 1
         node = name
+        if trunk and not name.startswith(("wd", "mask") if mask == 1 else "wd"):
+            width = CLK_TRUNK if name == "clk" else TRUNK
+            d.wire(node, node := f"{name}_trunk", trunk * per_um(process(level).m123, width), trunk * m4)
         for k in range(count):
             um = pitch * (k > 0 or 0.5)
             d.wire(node, f"{name}_{k}", um * ohm[CLK_WIDTH if name == "clk" else 24] / tracks, um * m4 * tracks)
@@ -135,10 +143,11 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
              vdd: float = 0.7, memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, level: str = "nominal", wires: dict[str, float] = LENGTHS, pitch: float = 5.6,
              lvt: bool = True, logic: dict[int, control.Netlist] | None = None, mask: int | None = None,
-             high: float = 0.5) -> Result:
+             high: float = 0.5, trunk: float = 0.0) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Their addresses are those of the macro. As in access.simulate only
     the first and the last row of a bank can be addressed. `pitch` is the width of an array in um, `logic` replaces
-    the control logic of some banks, and `mask` and `high` are those of access.simulate."""
+    the control logic of some banks, `mask` and `high` are those of access.simulate, and `trunk` is how many um the pins
+    are away from the channel."""
     n_bits, words, per_bank = cols // MUX, MUX * rows * count, MUX * rows
     bits = (0, n_bits - 1) if bits is None else bits
     full = tuple(range(count)) if full is None else full
@@ -150,7 +159,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 400.0, count: int
     address_bits, ohm = words.bit_length() - 1, per_um(process(level).m4, 24)
     inputs = ["clk", "ce", "we", *(f"addr{i}" for i in range(address_bits)), *_data(bits, mask)]
     timing = timing or control.timing(rows, cols)
-    _input_wires(d, inputs, count, level, pitch)
+    _input_wires(d, inputs, count, level, pitch, trunk, mask)
     for k in range(count):
         bank = Bank(k, count)
         if k in full:
@@ -232,9 +241,10 @@ class Selected:
 
 def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, cols: int = 64, halves: int = 2,
            pitch: float = 10.75, setup: float = SETUP, hold: float = HOLD, cycle: float = 420.0, vdd: float = 0.7,
-           level: str = "nominal",
-           wires: dict[str, float] = LENGTHS, lvt: bool = True, logic: control.Netlist | None = None) -> Selected:
-    """Only the control logic of one array, with the wires from the pins and the other arrays as loads on them. In turn
+           level: str = "nominal", wires: dict[str, float] = LENGTHS, lvt: bool = True,
+           logic: control.Netlist | None = None, trunk: float = 0.0) -> Selected:
+    """Only the control logic of one array, with the wires from the pins and the other arrays of the same channel as
+    loads on them: `halves` rows of arrays, and `trunk` um of M3 from the pins to the channel. In turn
     `bank` is addressed, no bank at all, and another bank whose number differs in one bit. This finds the setup and
     hold time of ce and the upper address bits much faster than whole accesses."""
     d = access._Deck(vdd, level)
@@ -243,7 +253,7 @@ def select(corner: str = "TT", bank: int = 0, count: int = 4, rows: int = 16, co
           replace(logic, name="control").spice(access._inside(logic, wires, level)))
     inputs = [p for p in logic.pins if re.fullmatch(r"clk|ce|we|addr\d+", p)]
     upper = _upper(inputs, count)
-    _input_wires(d, inputs, count, level, pitch)
+    _input_wires(d, inputs, count, level, pitch, trunk)
     for name in inputs:
         for k in range(count):
             load = CLK_INPUT if name == "clk" else INPUT

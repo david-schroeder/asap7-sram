@@ -138,6 +138,7 @@ def check(layout: kdb.Layout, top: kdb.Cell, devices: Iterable[Mos], pins: Itera
     comparison supply rails also count as joined if only the substrate or a well connects them."""
     devices, pins = list(devices), list(pins)
     for bulk in (False, True):
+        res = None  # frees the netlists of the first comparison, which are hundreds of MB for a large macro
         res = compare(extract(layout, top, bulk=bulk), reference(top.name, devices, pins, bulk=bulk))
         if not res.match:
             res.log.insert(0, "with wells and substrate:" if bulk else "metal alone:")
@@ -219,16 +220,17 @@ def _merge_folded_stacks(ckt: kdb.Circuit) -> None:
 
     while True:
         ckt.combine_devices()
-        seen: dict[tuple, kdb.Net] = {}
+        same: dict[tuple, list[kdb.Net]] = {}
         for net in ckt.each_net():
             sig = signature(net)
-            if sig is None:
-                continue
-            if sig in seen:
-                ckt.join_nets(seen[sig], net)
-                break
-            seen[sig] = net
-        else:
+            if sig is not None:
+                same.setdefault(sig, []).append(net)
+        same = {sig: nets for sig, nets in same.items() if len(nets) > 1}
+        # All at once, because a large macro has thousands of them. Joining some can make others equal
+        for first, *others in same.values():
+            for net in others:
+                ckt.join_nets(first, net)
+        if not same:
             return
 
 
