@@ -125,6 +125,7 @@ def test_margins_and_slow_wires_are_as_described(macro, results):
         assert slow > characterized.DELAY * nominal, corner
         assert slow / nominal == pytest.approx(1.15, abs=0.015), corner
         assert characterized.CONSTRAINT >= characterize.SPARE
+        assert min(r["checks"]["order of the control lines"].values()) > 0, corner
         for kind in ("setup", "hold"):
             for pin in r["setup"]:
                 nominal, slow = r["checks"][f"{kind} of {pin}, slow wires"]

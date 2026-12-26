@@ -41,7 +41,7 @@ def text(macro: Macro) -> str:
     def data_input(name):
         bits, _ = m.signals[name]
         group = f"pin({name})" if bits is None else f"bus({name})"
-        extra, conditions = [], ((),)
+        extra, conditions, own = [], ((),), m.own_bits(name)
         if name == "addr_in":
             extra = [f"bus_type : {m.name}_ADDRESS;"]
         elif name == "wd_in":
@@ -50,10 +50,19 @@ def text(macro: Macro) -> str:
             conditions = (('when : "(! (we_in) )";',), ('when : "(we_in)";',))
         elif name == "w_mask_in":
             extra = [f"bus_type : {m.name}_MASK;"]
-        return _group(group, *extra, "direction : input;", f"capacitance : {_num(p.of('input_cap', name))};",
-                      *constraints(name),
-                      *(line for when in conditions
-                        for line in energy("energy_template_sigslew", *(p.of("input_energy", name),) * 2, *when)))
+        both = "direction : input;", f"capacitance : {_num(p.of('input_cap', name))};"
+
+        def values(key):
+            return [*constraints(key),
+                    *(line for when in conditions
+                      for line in energy("energy_template_sigslew", *(p.of("input_energy", key),) * 2, *when))]
+
+        if not own:
+            return _group(group, *extra, *both, *values(name))
+        return _group(group, *extra, *both, *(
+            line for low, high, key in ((0, own - 1, f"{name}[{own - 1}:0]"), (own, bits - 1, name))
+            for line in _group(f"pin({name}[{high}:{low}])" if high > low else f"pin({name}[{low}])", *both,
+                               *values(key))))
 
     kinds = CYCLES.items() if isinstance(p.cycle_energy, dict) else (("", ""),)
     pulses = [f"min_pulse_width_{level} : {_num(v)};" for level, v in (("high", t.min_high), ("low", t.min_low)) if v]

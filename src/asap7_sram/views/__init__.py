@@ -9,6 +9,7 @@ Lengths are nm, with the lower left corner of the outline at (0, 0). Everything 
 the FakeRAM Liberty files: ns, pF, V, uW and pJ.
 """
 import math
+import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -47,7 +48,9 @@ class Timing:
     loads: tuple[float, ...]  # pF, output loads of the tables
     clk_to_out: Table  # ns, [slew of clk][load]
     out_slew: tuple[float, ...]  # ns, [load]
-    setup: dict[str, float | Table]  # ns for each of Macro.data_inputs; a table is [slew of clk][slew of the pin]
+    # ns for each of Macro.data_inputs; a table is [slew of clk][slew of the pin]. The lowest bits of a bus can have
+    # their own as "addr_in[1:0]", then also in `hold` and Power.input_energy, and the name alone means the other bits
+    setup: dict[str, float | Table]
     hold: dict[str, float | Table]
     min_period: float  # ns
     constraint_slews: tuple[float, ...] = ()  # ns, transitions of the tables in setup and hold if not `slews`
@@ -118,6 +121,17 @@ class Macro:
     def data_inputs(self) -> list[str]:
         """All inputs but clk."""
         return [n for n in self.signals if n in (*INPUTS, "w_mask_in")]
+
+    def own_bits(self, name: str) -> int:
+        """How many of the lowest bits of an input have their own times and energy, see Timing.setup."""
+        found = [re.fullmatch(rf"{name}\[(\d+):0\]", key) for key in self.timing.setup]
+        return next((int(match[1]) + 1 for match in found if match), 0)
+
+    @property
+    def timed(self) -> list[str]:
+        """What `setup`, `hold` and `input_energy` are given for."""
+        own = {n: self.own_bits(n) for n in self.data_inputs}
+        return [key for n, count in own.items() for key in ([f"{n}[{count - 1}:0]"] if count else []) + [n]]
 
     def pin_names(self) -> list[str]:
         names = []
@@ -226,15 +240,17 @@ def _number_errors(m: Macro) -> list[str]:
         bad.append("clk_to_out falls with a rising load")
     table("out_slew", (t.out_slew,), 1, len(t.loads))
     for kind in ("setup", "hold"):
-        if set(getattr(t, kind)) != set(m.data_inputs):
-            bad.append(f"{kind} must be given for {', '.join(m.data_inputs)}")
+        if set(getattr(t, kind)) != set(m.timed):
+            bad.append(f"{kind} must be given for {', '.join(m.timed)}")
         else:
-            for pin in m.data_inputs:
+            for pin in m.timed:
                 n = len(t.constraint_index)
                 table(f"{kind} of {pin}", t.constraint(kind, pin), n, n, negative=True)
     values = {"min_period": t.min_period, "leakage": p.leakage, "clk_cap": p.clk_cap, "voltage": m.voltage}
     values |= {k: v for k, v in (("min_high", t.min_high), ("min_low", t.min_low)) if v is not None}
-    for name, keys in (("cycle_energy", CYCLES), ("input_energy", m.data_inputs), ("input_cap", m.data_inputs)):
+    bad += [f"{name} has no bits besides the lowest {m.own_bits(name)}" for name in m.data_inputs
+            if m.own_bits(name) >= (m.signals[name][0] or 1)]
+    for name, keys in (("cycle_energy", CYCLES), ("input_energy", m.timed), ("input_cap", m.data_inputs)):
         value = getattr(p, name)
         if not isinstance(value, dict):
             values[name] = value

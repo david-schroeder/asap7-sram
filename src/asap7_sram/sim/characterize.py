@@ -51,7 +51,7 @@ from ..circuits import MUX
 from . import constraints, cycles, extracted, ngspice
 from .assembled import Block
 from .cycles import Op, Result
-from .extracted import Model
+from .extracted import COLUMN, Model
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,7 @@ CYCLES = ("read", "write", "idle")
 EDGES = {"rise": True, "fall": False}
 SLEW, LOAD = 20.0, 5.76  # where only the other one varies, and for everything that is not a table
 SPARE = 10.0  # ps more than the setup time that was found, while the hold time is searched. The views promise more
+SWING = 5.0  # ps per fF of load that an output takes longer to get to its new level, at most. At SS it is 4 to 90 %
 PULSE = 0.25  # part of the time from clock to output that clk is high or low at least
 LONG = 1500.0  # ps, a cycle that is long enough at any corner, also for four banks of 128 rows
 PERIOD = 1.45, 1.40  # the shortest cycle over the time from clock to output is mostly between. The search starts there
@@ -124,7 +125,7 @@ def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, sta
     first, wires = (start(name, _delay, x, c, SLEW, LOAD, LONG, urgent=True)
                     for name, x in (("first access", m), ("slow wires", slow)))
     delay, longer = (_slowest(f.result()) for f in (first, wires))
-    pulse, inputs = PULSE * delay, tuple(m.pins())
+    pulse, inputs = PULSE * delay, tuple(m.inputs())
     with ThreadPoolExecutor() as pool:
         table = pool.submit(_table, m, c, first.result(), start)
         both = extracted.few(blocks[worst.block].far, tuple(sorted({*worst.bits, worst.split})))
@@ -133,14 +134,15 @@ def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, sta
                   for n in (*inputs, *((constraints.PICKED,) if m.picked else ()))}
         energy = pool.submit(_energy, blocks, c, 3 * delay, start)
         clk_to_out, out_slew, checked = table.result()
-        limits = {n: f.result() for n, f in limits.items()}
+        limits, (shortest, order) = {n: f.result() for n, f in limits.items()}, period.result()
         if m.picked:
             limits["addr_in"] = _larger(limits["addr_in"], limits.pop(constraints.PICKED))
         return {"clk_to_out": clk_to_out, "out_slew": out_slew,
                 **{kind: {n: limits[n][kind] for n in inputs} for kind in ("setup", "hold")},
-                "min_period": period.result(), "min_high": pulse, "min_low": pulse, **energy.result(),
-                "checks": {  # what the tables say, and a direct simulation or one with slow wires
+                "min_period": shortest, "min_high": pulse, "min_low": pulse, **energy.result(),
+                "checks": {  # what the tables say, and a direct simulation or one with slow wires. Or ps that are left
                     "slowest slew and largest load": [clk_to_out[-1][-1], checked], "slow wires": [delay, longer],
+                    "order of the control lines": order,
                     **{f"{kind} of {n}, slow wires": limits[n][f"slow {kind}"] for kind in ("setup", "hold")
                        for n in inputs}}}
 
@@ -172,7 +174,7 @@ def _delay(m: Model, c: Corner, clk_slew: float, load: float, cycle: float, coun
     state."""
     ops, memory = _sequence(m)
     ops = ops[:count]
-    cycle += 2 * clk_slew
+    cycle += 2 * clk_slew + SWING * load
     result, w = extracted.measure(m, ops, cycle=cycle, memory=memory, clk_slew=clk_slew, loads=(load,) * len(m.bits),
                                   setup=100 + 0.5 * clk_slew, hold=100 + 0.5 * clk_slew, **_settings(c))
     if not _right(result):
@@ -215,10 +217,18 @@ def _table(m: Model, c: Corner, first: dict, start: Start) -> tuple[list[list[fl
 # --- shortest cycle -------------------------------------------------------------------------------------------
 
 def _access(m: Model, c: Corner, cycle: float, high: float) -> dict:
-    """What `_as_good` compares, for a run with clk high for the part `high` of each cycle."""
+    """What `_as_good` compares, for a run with clk high for the part `high` of each cycle. If that is short, inputs
+    keep their value after the edge. Then an address can stay, and the read mux that opens after an access is the one
+    that was open before, which is the fastest."""
     ops, memory = _sequence(m)
-    r = extracted.simulate(m, ops, cycle=cycle, memory=memory, high=high, setup=100, hold=100, **_settings(c))
+    r = extracted.simulate(m, ops, cycle=cycle, memory=memory, high=high, setup=100,
+                           hold=None if high < 0.5 else 100, **_settings(c))
+    return _seen(r)
+
+
+def _seen(r: Result) -> dict:
     return {"right": _right(r), "delay": [x.delay for x in r.cycles], "split": [x.split for x in r.cycles],
+            "order": r.margins,
             "margins": [r.margins[rule] for rule in (
                 "precharge off before wordline on", "read mux off before sense amplifier on", cycles.WRITTEN)]}
 
@@ -233,8 +243,9 @@ def _as_good(r: dict, relaxed: dict) -> bool:
             and all(a >= b - 3 for a, b in zip(r["margins"], relaxed["margins"])))
 
 
-def _period(m: Model, c: Corner, delay: float, pulse: float, start: Start) -> float:
-    """The shortest cycle in ps, up to 4 ps too long, if clk is high or low for `pulse` ps or more."""
+def _period(m: Model, c: Corner, delay: float, pulse: float, start: Start) -> tuple[float, dict[str, float]]:
+    """The shortest cycle in ps, up to 4 ps too long, if clk is high or low for `pulse` ps or more. And the margins of
+    cycles.Result in a long one."""
     def run(cycle: float) -> list[Future]:
         return [start(f"cycle {cycle:.1f} ps, clk {level} for {pulse:.1f} ps", _access, m, c, cycle, high, urgent=True)
                 for level, high in (("high", pulse / cycle), ("low", 1 - pulse / cycle))]
@@ -251,7 +262,7 @@ def _period(m: Model, c: Corner, delay: float, pulse: float, start: Start) -> fl
         xs = [good, *tried, bad]
         good, bad = xs[fails], xs[fails + 1]
         tried = [good - (good - bad) * k / 3 for k in (1, 2)]
-    return good
+    return good, {rule: min(r["order"][rule] for r in reference) for rule in reference[0]["order"]}
 
 
 # --- setup and hold ---------------------------------------------------------------------------------------------
@@ -323,7 +334,7 @@ def _energy(blocks: list[Block], c: Corner, cycle: float, start: Start) -> dict:
             part, whole = (extracted.few(m, chosen[:n], inputs=True, drivers=drivers) for drivers in (False, True))
             runs[i, n] = start(f"energy of array {i} with {n} bits", _charges, part, c, cycle)
             resting[i, n] = start(f"leakage of array {i} with {n} bits", _leakage, whole, c)
-    names = tuple(blocks[0].near.pins())
+    names = tuple(blocks[0].near.inputs())
     cycle_energy, input_energy = dict.fromkeys(CYCLES, 0.0), dict.fromkeys(names, 0.0)
     abreast = sum(block.count * block.share for block in blocks)  # arrays that share the bits of a word
     leakage, wires, gates, data = 0.0, {}, defaultdict(float), {n: 0.0 for n in names if n in ("wd_in", "w_mask_in")}
@@ -348,7 +359,7 @@ def _energy(blocks: list[Block], c: Corner, cycle: float, start: Start) -> dict:
             input_energy[name] += block.count / abreast * reach[name] * found[few][f"energy of {name}"]
         metal = _metal(block.near)
         longest = {n: max(fF for net, fF in metal.items() if net.startswith(n)) for n in data}
-        for name in ("we_in", "addr_in"):
+        for name in ("we_in", "addr_in", COLUMN):
             input_energy[name] += block.count * r[f"energy of {name}"]
         input_energy["ce_in"] += block.count * (block.share * r["energy of ce_in"]
                                                 + (1 - block.share) * r.get("energy of ce_in, other", 0.0))
@@ -393,7 +404,7 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
     def word(two: int) -> int:
         return sum((two >> i % 2 & 1) << b for i, b in enumerate(m.bits))
 
-    far, near, data, pins = 0, m.words - 1, word(1), m.pins()
+    far, near, data, pins = 0, m.words - 1, word(1), m.inputs()
     setup, ramp = 100.0, extracted.SLEW / extracted.FULL
     # cycles start before the inputs change
     starts = [extracted.first_edge() + i * cycle - setup - ramp for i in range(len(_KINDS) + 1)]
@@ -407,8 +418,9 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
 
     # One input at a time up and down, without an access
     read, still = Op(far, data), Op(far, data, ce=False)
-    toggles = {"addr_in": replace(still, addr=near), "wd_in": replace(still, data=m.full ^ data),
-               "we_in": replace(still, we=True), **({"w_mask_in": replace(still, mask=0)} if m.mask else {})}
+    toggles = {"addr_in": replace(still, addr=near - MUX + 1), COLUMN: replace(still, addr=1),
+               "wd_in": replace(still, data=m.full ^ data), "we_in": replace(still, we=True),
+               **({"w_mask_in": replace(still, mask=0)} if m.mask else {})}
     ops = [read, read, still, still, *(op for changed in toggles.values() for op in (changed, still)), still,
            read, read]
     w, e = run(ops, {far: data, near: data})
@@ -416,6 +428,9 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
     idle = e[-3]
     inputs = {n: (e[i] + e[i + 1] - 2 * idle) / 2 / len(pins[n]) for i, n in zip(range(4, len(ops), 2), toggles)}
     inputs["ce_in"] = (e[2] - idle + e[-2] - e[-1]) / 2
+    # Whether one or more of these bits change, one line of the read mux opens and one closes. When the next column is
+    # a random one, one bit changes on average, and the column does in all but 1 of MUX cases
+    inputs[COLUMN] *= len(pins[COLUMN]) * (1 - 1 / MUX) / (len(pins[COLUMN]) / 2)
 
     begin = starts[len(ops) - 2]
     quiet = _integral(w, "i(vdd)", begin - calm, begin) / calm
@@ -443,7 +458,8 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
         a, b = ops[i - 1], ops[i]
         rising = (shown[i] & ~shown[i - 1]).bit_count()
         found[_KINDS[i]].append(e[i] - rising * LOAD * c.voltage ** 2 - (a.we != b.we) * inputs["we_in"]
-                                - (a.addr ^ b.addr).bit_count() * inputs["addr_in"]
+                                - ((a.addr ^ b.addr) // MUX).bit_count() * inputs["addr_in"]
+                                - ((a.addr ^ b.addr) % MUX).bit_count() * inputs[COLUMN]
                                 - (a.data ^ b.data).bit_count() * inputs["wd_in"])
     return ({kind: sum(v) / len(v) for kind, v in found.items()} | other | {"idle": idle, "quiet": quiet}
             | {f"energy of {n}": fJ for n, fJ in inputs.items()} | _pins(m, c))

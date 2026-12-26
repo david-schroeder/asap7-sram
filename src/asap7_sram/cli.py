@@ -96,7 +96,7 @@ def _build_macro(layout, args) -> macro_layout.MacroLayout | assembly.Assembly:
         words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
     number, count = split
     folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
-    return assembly.build(layout, BITCELLS[args.cell], words, bits, folder=folder, lvt=args.lvt, count=count,
+    return assembly.build(layout, BITCELLS[args.cell], words, bits, folder=folder, lvt=not args.rvt, count=count,
                           number=number, mask=args.mask)
 
 
@@ -254,7 +254,8 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument("--bits", type=int, default=8)
             p.add_argument("--rows", type=int, help="with this or --cols, one array of that size")
             p.add_argument("--cols", type=int)
-            p.add_argument("--lvt", action="store_true", help="low threshold cells on the critical path")
+            p.add_argument("--rvt", action="store_true",
+                           help="no low threshold cells on the critical path, for less leakage")
             p.add_argument("--mask", type=int, metavar="BITS",
                            help="with a write mask that has one bit for every BITS bits of data")
         if fn is cmd_path:

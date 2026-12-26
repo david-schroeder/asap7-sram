@@ -82,8 +82,9 @@ def test_same_input_gives_the_same_file(small, tmp_path, monkeypatch):
     assert files[0] == files[1]
 
 
-@pytest.mark.parametrize("error,timing", [("DPL-0036", Timing(sense=("AND2x2",) * 5, hold=("HB1xp67",) * 2)),
-                                          ("GPL-0301", Timing(sense=("AND2x2",) * 7))])
+@pytest.mark.parametrize("error,timing", [
+    ("DPL-0036", Timing(sense=("AND2x2",) * 5, amplify=("HB1xp67",), hold=("HB1xp67",) * 2)),
+    ("GPL-0301", Timing(sense=("AND2x2",) * 7))])
 def test_nearly_full_rows_get_one_more(error, timing, tmp_path, monkeypatch):
     """Placement fails with either error when the control logic has just enough room by its width."""
     monkeypatch.setattr(macro_layout, "FILL", 1.0)

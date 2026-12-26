@@ -175,9 +175,12 @@ class TestAccess:
         assert copy.ok and [c.delay for c in copy.cycles[1:]] == pytest.approx([c.delay for c in result.cycles[1:]])
         assert not any(r.ok for r in damaged), damaged
 
-    def test_a_sense_amplifier_that_starts_too_early_is_noticed(self):
+    def test_a_sense_amplifier_that_starts_too_early_is_noticed(self, macro):
+        """At SS and 0.63 V, where the cell is slowest. Elsewhere the read mux is open early enough even then."""
         ly, built = build(Timing(sense=()))
-        assert not simulate(extracted.model(built, ly)).ok
+        slow = {"cycle": 650, "corner": "SS", "vdd": 0.63}
+        assert simulate(macro[2], **slow).ok
+        assert not simulate(extracted.model(built, ly), **slow).ok
 
     def test_only_addresses_with_real_cells(self, macro):
         with pytest.raises(ValueError, match="rows 0 and 15"):

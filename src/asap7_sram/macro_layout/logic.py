@@ -68,7 +68,7 @@ class Part:
         return [Mos(m.model, self.net(m.d), self.net(m.g), self.net(m.s), m.nfin) for m in self.netlist.devices()]
 
 
-def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = False, mask: int | None = None,
+def parts(rows: int, bits: int, timing: Timing = Timing(), lvt: bool = True, mask: int | None = None,
           bank: Bank | None = None) -> list[Part]:
     """The control logic, then the bit slices, then the registers for mask bits that `mask` bits share. The names are
     those of the data path and of the macro's pins."""

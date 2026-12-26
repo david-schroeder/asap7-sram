@@ -10,8 +10,11 @@ tool grants both at once, and with slow edges the time between can be too short 
 everything that the input controls does the same as in a cycle where `x` is large: the same edges at half the supply,
 none more than LATE later or earlier, and no line that should stay closed gets more than THRESHOLD of gate
 drive. What is watched
-  * addr_in, all bits of which change together: the first and the last wordline, which are selected in turn, and the
-    select lines of the read mux that belong to them. If a bit is late or wrong, the selected ones notice
+  * addr_in, the bits that pick the row, all of which change together: the first and the last wordline, which are
+    selected in turn
+  * COLUMN, the bits that pick the column, which change together as well: the read mux of all columns. It follows the
+    address and not clk, so its edges may move. What counts is the time from there to the wordline, see `column`, and
+    that is the wordline of the last row, which opens first
   * ce_in: the latch ACT and what it does together with SET, which comes before it: a line of the first decoder, XA0,
     and the precharge. The rest of the access only follows these. SET itself may fall at any time when ACT is there.
     With banks that depends on ce, and so does how soon ACT falls after DONE if clk is still high then. Both times are
@@ -30,7 +33,7 @@ from dataclasses import dataclass
 from ..circuits import MUX
 from ..pex.reduce import Network
 from . import cycles, extracted
-from .extracted import FULL, Model
+from .extracted import COLUMN, FULL, Model
 
 LATE = 3.0  # ps
 STEP = 2.0  # ps, how finely a time is searched for
@@ -39,6 +42,10 @@ POINTS = 2  # times tried in one simulation, each for a rising and a falling inp
 WRONG = 100.0  # ps for which an input is wrong before its setup time, when a hold time is searched for
 PICKED = "bank"
 ACCESS = "ctl_act", "ctl_donen", "XA0", "PCHB"  # each has an edge when an access starts, or ends for DONE, and one back
+OPEN = 10.0  # ps from the read mux to the wordline, both at half the supply. With less, the split on the sense lines
+# gets more than 10 mV smaller than with an early address, which characterize._as_good does not take
+EARLY = 1.0  # ps that the read mux may close before the usual time, when a latch loses the address before SENSE closes
+# the mux. In a ps the sense lines get about 3 mV further apart
 SETTLE = 30.0  # ps before a cycle's edge that belong to it. By then the access before it is over
 
 
@@ -52,6 +59,8 @@ class Front:
     inverted: tuple[str, ...]  # pins that are 0 when the input is 1
     start: dict[str, float]
     back: frozenset[str]  # watched nodes whose last edge in a cycle may move
+    wordline: tuple[str, ...] = ()  # for COLUMN: the wordline at the first and at the last bit, and
+    mux: tuple[tuple[str, ...], ...] = ()  # the line of the read mux of each column there
 
 
 def front(m: Model, name: str, apart: bool = False) -> Front:
@@ -59,8 +68,14 @@ def front(m: Model, name: str, apart: bool = False) -> Front:
     def gate(net: str) -> str:
         return next(d.g for d in m.network.devices if m.of[d.g] == net)
 
-    if name == "addr_in":
-        watched = tuple(m.nodes[n] for n in ("wl0_0", f"wl{m.rows - 1}_0", "YB0_0", f"YB{MUX - 1}_0"))
+    def ends(line: str) -> tuple[str, ...]:
+        return tuple(m.nodes[f"{line}_{b}"] for b in (m.bits[0], m.bits[-1]))
+
+    wordline, mux = (), ()
+    if name == COLUMN:
+        watched, wordline, mux = (), ends(f"wl{m.rows - 1}"), tuple(ends(f"YB{k}") for k in range(MUX))
+    elif name == "addr_in":
+        watched = tuple(m.nodes[f"wl{row}_{m.bits[0]}"] for row in (0, m.rows - 1))
     elif name == "wd_in":
         watched = tuple(m.nodes[f"D{b}"] for b in m.bits)
     elif name == "w_mask_in":
@@ -68,21 +83,24 @@ def front(m: Model, name: str, apart: bool = False) -> Front:
     else:
         nets = {"we_in": ("ctl_wen",), "ce_in": (*ACCESS, "ctl_bank_clk", "off"), PICKED: (*ACCESS, "off")}[name]
         watched = tuple(gate(m.hidden[n]) for n in nets if n in m.hidden)
-    pins = m.pins() | {PICKED: tuple(m.picked)}
+    pins = m.inputs() | {PICKED: tuple(m.picked)}
     tested = dict(zip(pins[name], ((p,) for p in pins[name]))) if apart else {name: pins[name]}
     seen = dict(zip(tested, ((n,) for n in watched), strict=True)) if apart else {name: watched}
 
     logic = [d for d in m.network.devices if d.name in m.logic]
-    needed = extracted.cone(logic, m.of, {m.of[n] for n in watched})
+    lines = {*wordline, *(n for line in mux for n in line)}
+    needed = extracted.cone(logic, m.of, {m.of[n] for n in (*watched, *lines)})
     devices = [d for d in logic if {m.of[d.d], m.of[d.s]} & needed]
     connected = {m.of[n] for d in devices for n in (d.d, d.g, d.s)}
-    still = {p: m.picked.get(p, int(n == "ce_in")) for n, group in pins.items() if n != name for p in group}
+    high = {"ce_in", "addr_in"} if name == COLUMN else {"ce_in"}  # all address bits of the last row
+    still = {p: m.picked.get(p, int(n in high)) for n, group in pins.items() if n != name for p in group}
     still = {p: value for p, value in still.items() if m.of[p] in connected}
-    net = extracted.cut(m, devices, [*watched, *pins[name], "clk", *still], still)
+    net = extracted.cut(m, devices, [*watched, *sorted(lines), *pins[name], "clk", *still], still)
     nodes = {n for d in net.devices for n in (d.d, d.g, d.s)}
     inverted = tuple(p for p, value in m.picked.items() if not value)
     back = frozenset(gate(m.hidden[n]) for n in ACCESS) if name in ("ce_in", PICKED) else frozenset()
-    return Front(net, tested, seen, still, inverted, {n: v for n, v in m.start.items() if n in nodes}, back)
+    start = {n: v for n, v in m.start.items() if n in nodes}
+    return Front(net, tested, seen, still, inverted, start, back, wordline, mux)
 
 
 def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float]], corner: str, vdd: float,
@@ -112,7 +130,7 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
                 cycles.change(points, edge + cycle - setup[name] - ramp - WRONG, value, ramp)
         lines += [extracted.source(pin, [(t, 1 - v) for t, v in points] if pin in f.inverted else points, vdd)
                   for pin in pins]
-    nodes = dict.fromkeys(n for name in offsets for n in f.watched[name])
+    nodes = dict.fromkeys(n for line in (*(f.watched[name] for name in offsets), f.wordline, *f.mux) for n in line)
     w = extracted.transient(lines, {n: f"v({n})" for n in nodes}, stop, corner, temperature)
 
     def events(node: str, i: int) -> list[tuple[bool, float]]:
@@ -131,11 +149,32 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
         return (len(want) == len(got) and all(a[0] == b[0] for a, b in zip(want, got))
                 and all(abs(a[1] - b[1]) <= LATE for a, b in zip(want[:fixed], got)))
 
+    def closes(wl: str, yb: str, i: int) -> float | None:
+        """When the read mux closes after the wordline has opened, or None if it was not open in time."""
+        edge = first + i * cycle
+        opened = next(iter(w.crossings(wl, vdd / 2, True, edge, edge + cycle)), None)
+        if opened is None or max(w.at(yb, t) for t in (opened - OPEN, opened)) > vdd / 2:
+            return None
+        return next((t - edge for t in w.crossings(yb, vdd / 2, True, opened, edge + cycle)), None)
+
+    def column(i: int) -> bool:
+        """Whether a read gets all of the signal of its column, and none of another. The read mux has to be open before
+        the wordline, and until SENSE closes it. As in cycles.judge, no other mux may be on together with it."""
+        picked = (len(f.mux) - 1) * (1 - i % 2)
+        for pair in zip(f.wordline, f.mux[picked]):
+            want, got = closes(*pair, 2 - i % 2), closes(*pair, i)
+            if want is None or got is None or abs(want - got) > EARLY:
+                return False
+        edge = first + i * cycle
+        return all(vdd - min(w.v[yb][w.index(a):w.index(b) + 1]) < cycles.THRESHOLD
+                   for k, line in enumerate(f.mux) if k != picked for yb in line
+                   for a, b in w.active([*f.wordline], cycles.THRESHOLD, True) if edge < a < edge + cycle)
+
     for name in offsets:
-        if not any(events(n, i) for n in f.watched[name] for i in (1, 2)):
+        if not f.mux and not any(events(n, i) for n in f.watched[name] for i in (1, 2)):
             raise RuntimeError(f"nothing happens after {name}, so its times cannot be found")
-    return {name: [all(same(n, i) for n in f.watched[name] for i in (2 * k + 1, 2 * k + 2)) for k in pairs]
-            for name in offsets}
+    return {name: [all(all(same(n, i) for n in f.watched[name]) and (not f.mux or column(i))
+                       for i in (2 * k + 1, 2 * k + 2)) for k in pairs] for name in offsets}
 
 
 def _between(good: dict[str, float], bad: dict[str, float]) -> dict[str, list[float]]:

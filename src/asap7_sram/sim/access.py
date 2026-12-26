@@ -272,7 +272,7 @@ def simulate(ops: list[Op], corner: str = "TT", cycle: float = 300.0, rows: int 
              bits: tuple[int, ...] | None = None, logic: control.Netlist | None = None, vdd: float = 0.7,
              memory: dict[int, int] | None = None, flip: bool = False, setup: float = SETUP,
              hold: float = HOLD, step: float = 1.0, level: str = "nominal", high: float = 0.5,
-             wires: dict[str, float] = LENGTHS, lvt: bool = False, mask: int | None = None) -> Result:
+             wires: dict[str, float] = LENGTHS, lvt: bool = True, mask: int | None = None) -> Result:
     """Run `ops`, one per clock cycle of `cycle` ps. Only the first and the last row can be addressed.
     `memory` is what they hold at the start, by address; `logic` replaces the control logic, and `lvt` puts LVT cells
     on the critical path of the bit slices and of the control logic, if that is not replaced. `level` picks the

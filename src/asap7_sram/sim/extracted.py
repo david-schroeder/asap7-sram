@@ -45,6 +45,8 @@ FULL = 0.8  # part of the supply between 10 and 90 %, where a slew counts
 SLEW = FULL * cycles.SLEW  # ps, that of access.py
 # nets between standard cells that somebody looks for: ACT, DONE, the register of we, and with banks see banks.py
 HIDDEN = r"ctl_act|ctl_donen|ctl_actn|ctl_wen|ctl_bank_clk|ctl_offq|off|bit\d+_line\d"
+COLUMN_BITS = MUX.bit_length() - 1  # of the address, the lowest ones, pick the column
+COLUMN = f"addr_in[{COLUMN_BITS - 1}:0]"
 LOADS, APART = 4, 3.0  # `cut` puts the loads on a net in up to so many places, one more for every so many um
 
 
@@ -85,6 +87,12 @@ class Model:
         return {"ce_in": ("ce_in",), "we_in": ("we_in",),
                 "addr_in": tuple(f"addr_in[{i}]" for i in range((self.words - 1).bit_length())),
                 "wd_in": tuple(self.nodes[f"wd{b}"] for b in self.bits), **masks}
+
+    def inputs(self) -> dict[str, tuple[str, ...]]:
+        """The same, but with the address bits that pick the column on their own as COLUMN. The read mux follows them
+        before the clock edge, so they need other setup and hold times than those that pick the row."""
+        pins = self.pins()
+        return pins | {"addr_in": pins["addr_in"][COLUMN_BITS:], COLUMN: pins["addr_in"][:COLUMN_BITS]}
 
 
 def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, level: str = "nominal") -> Model:
@@ -374,23 +382,26 @@ def measure(m: Model, ops: list[Op], corner: str = "TT", cycle: float = 400.0, v
             clk_slew: float = SLEW, slew: float = SLEW,
             loads: tuple[float, ...] | None = None) -> tuple[Result, cycles.Waves]:
     """Run `ops`, one per clock cycle of `cycle` ps, like access.simulate. `setup` and `hold` can have one value for
-    each input, as {"we_in": ...}. Without `hold`, inputs keep their value until `setup` before the next edge. Slews
-    are 10 to 90 %, in ps, and `loads` are the fF on each output that is simulated. The waves have the nodes of
-    access.py, and the current out of the source of each supply and pin as i(vdd), i(clk), ..."""
+    each of Model.inputs, as {"we_in": ...}, and without one for COLUMN that of addr_in counts there. Without `hold`,
+    inputs keep their value until `setup` before the next edge. Slews are 10 to 90 %, in ps, and `loads` are the fF on
+    each output that is simulated. The waves have the nodes of access.py, and the current out of the source of each
+    supply and pin as i(vdd), i(clk), ..."""
     if any(op.ce and op.addr // MUX not in (0, m.rows - 1) for op in ops):
         raise ValueError(f"only the addresses of rows 0 and {m.rows - 1} have real cells")
     memory = {MUX * r + c: 0 for r in (0, m.rows - 1) for c in range(MUX)} | (memory or {})
     first = first_edge(clk_slew, slew)
     stop = first + len(ops) * cycle + TAIL
     lines = deck(m, vdd, memory, flip)
+    address = [lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())]
     values = {"ce_in": [lambda op: int(op.ce)], "we_in": [lambda op: int(op.we)],
-              "addr_in": [lambda op, i=i: op.addr >> i & 1 for i in range((m.words - 1).bit_length())],
+              "addr_in": address[COLUMN_BITS:], COLUMN: address[:COLUMN_BITS],
               "wd_in": [lambda op, b=b: op.data >> b & 1 for b in m.bits],
               "w_mask_in": [lambda op, j=j: op.mask >> j & 1 for j in m.masks]}
     lines.append(source("clk", cycles.clock(len(ops), cycle, high, clk_slew / FULL, first), vdd))
-    for name, pins in m.pins().items():
-        before, after = (x[name] if isinstance(x, dict) else x for x in (setup, hold))
+    for name, pins in m.inputs().items():
         for pin, value in zip(pins, values[name], strict=True):
+            before, after = (x.get(name, x.get(name.partition("[")[0])) if isinstance(x, dict) else x
+                             for x in (setup, hold))
             points = (_steady(ops, value, cycle, before, slew / FULL, first) if after is None else
                       cycles.wave(ops, value, cycle, before, after, slew / FULL, first))
             lines.append(source(pin, points, vdd))

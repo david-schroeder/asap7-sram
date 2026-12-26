@@ -130,6 +130,10 @@ def timing(**changes):
     (timing(slews=(0.05, 0.01, 0.2)), "slews must be"),
     (timing(setup={"we_in": 0.03}), "setup must be given for"),
     (timing(hold={**TIMING.hold, "we_in": float("nan")}), "hold of we_in has values"),
+    (timing(setup={**TIMING.setup, "addr_in[1:0]": 0.05}), r"hold must be given for .*addr_in\[1:0\], addr_in"),
+    (timing(**{kind: {**getattr(TIMING, kind), "addr_in[5:0]": 0.05} for kind in ("setup", "hold")}),
+     "addr_in has no bits besides the lowest 6"),
+    (timing(setup={**TIMING.setup, "addr_in[2:1]": 0.05}), "setup must be given for"),
     (timing(min_period=0), "min_period is 0"),
     (timing(constraint_slews=(0.01, 0.3)), "setup of wd_in must be a table of 2 x 2"),
     (timing(min_low=-0.1), "min_low is -0.1"),
@@ -469,10 +473,12 @@ def test_opensta_reads_back_the_numbers(files, tmp_path, i, j):
 # A macro whose numbers are known, with what only that has: energy for each kind of cycle, values for each input,
 # limits for clk, own slews for setup and hold, and one Liberty file for each corner
 KNOWN = replace(TIMING, constraint_slews=(0.02, 0.3), min_high=0.061, min_low=0.072,
-                setup=TIMING.setup | {"wd_in": ((0.041, 0.042), (0.043, 0.044))})
+                setup=TIMING.setup | {"wd_in": ((0.041, 0.042), (0.043, 0.044)), "addr_in[1:0]": 0.055},
+                hold=TIMING.hold | {"addr_in[1:0]": 0.013})
 ENERGY = {"read": 0.7, "write": 0.8, "idle": 0.1}
 KNOWN_POWER = replace(POWER, cycle_energy=ENERGY,
-                      input_energy={"we_in": 0.01, "ce_in": 0.02, "addr_in": 0.03, "wd_in": 0.04},
+                      input_energy={"we_in": 0.01, "ce_in": 0.02, "addr_in": 0.03, "addr_in[1:0]": 0.05,
+                                    "wd_in": 0.04},
                       input_cap={"we_in": 0.0011, "ce_in": 0.0012, "addr_in": 0.0013, "wd_in": 0.0014})
 CORNERS = (("SS", 0.63, 100.0), ("TT", 0.7, 25.0))
 KNOWN_STA = """
@@ -484,11 +490,16 @@ set_clock_transition 0.3 [get_clocks clk]
 set_input_transition 0.02 [get_ports {{a* we ce d*}}]
 set_input_delay 0 -clock clk [get_ports {{a* we ce d*}}]
 report_checks -from d[5] -path_delay max -digits 5
+foreach bit {{0 1 2 5}} {{ foreach delay {{max min}} {{
+  puts "PATH a[$bit] $delay"
+  report_checks -from a[$bit] -path_delay $delay -digits 5
+}} }}
+puts "PATHS END"
 foreach fall {{0.1 0.9}} {{
   create_clock -name clk -period 1 -waveform "0 $fall" [get_ports clk]
   report_check_types -min_pulse_width -digits 5 -verbose
 }}
-foreach pin {{we_in ce_in addr_in[1] wd_in[1]}} {{
+foreach pin {{we_in ce_in addr_in[1] addr_in[2] wd_in[1]}} {{
   puts "CAP $pin [get_property [get_lib_pins */made_up_64x8/$pin] capacitance]"
 }}
 set_power_activity -input -activity 0 -duty 0
@@ -497,6 +508,12 @@ foreach {{kind we ce}} {{read 0 1 write 1 1 idle 1 0}} {{
   set_power_activity -input_ports ce -activity 0 -duty $ce
   puts "POWER $kind"
   report_power -instances ram -digits 6
+}}
+foreach bit {{1 2}} {{
+  set_power_activity -input_ports a[$bit] -activity 1 -duty 0.5
+  puts "POWER idle a[$bit]"
+  report_power -instances ram -digits 6
+  set_power_activity -input_ports a[$bit] -activity 0 -duty 0
 }}
 """
 
@@ -525,19 +542,34 @@ def test_opensta_reads_back_what_only_known_macros_have(known, tmp_path):
     code, out = run("sta", "-no_splash", "-exit", "x.tcl", cwd=tmp_path)
     assert code == 0 and not re.search(r"Error|Warning", out), out
     assert float(re.search(r"(-[\d.]+)\s.*library setup time", out)[1]) == pytest.approx(-0.043, abs=2e-5)
+    paths = out.split("PATHS END")[0].split("PATH ")[1:]
+    assert len(paths) == 8
+    for path in paths:  # each bit has its own values, or those of the rest of the bus
+        bit, kind = re.match(r"a\[(\d)\] (max|min)", path).groups()
+        name = "addr_in[1:0]" if int(bit) < 2 else "addr_in"
+        kind, sign = ("setup", -1) if kind == "max" else ("hold", 1)
+        found = float(re.search(rf"(-?[\d.]+)\s.*library {kind} time", path)[1])
+        assert found == pytest.approx(sign * getattr(KNOWN, kind)[name], abs=2e-5), path
     for level, ns in (("high", KNOWN.min_high), ("low", KNOWN.min_low)):
         assert float(re.search(rf"([\d.]+)\s+required pulse width \({level}\)", out)[1]) == ns
     for pin, pF in KNOWN_POWER.input_cap.items():
         assert float(re.search(rf"CAP {pin}\S* (\S+)", out)[1]) == pytest.approx(pF, rel=1e-3), out
-    for kind, report in zip(ENERGY, out.split("POWER ")[1:]):
-        internal = float(re.search(r"^\s*(\d\S+)\s.*\bram$", report, re.M)[1])  # W, at 1 GHz
-        assert report.startswith(kind) and internal == pytest.approx(ENERGY[kind] * 1e-3, rel=1e-3), report
+    def internal(report: str) -> float:
+        return float(re.search(r"^\s*(\d\S+)\s.*\bram$", report, re.M)[1])  # W, at 1 GHz
+
+    *cycles, column, row = out.split("POWER ")[1:]
+    for kind, report in zip(ENERGY, cycles, strict=True):
+        assert report.startswith(kind) and internal(report) == pytest.approx(ENERGY[kind] * 1e-3, rel=1e-3), report
+    for report, name in ((column, "addr_in[1:0]"), (row, "addr_in")):  # which changes once in every cycle
+        fJ = ENERGY["idle"] + KNOWN_POWER.input_energy[name]
+        assert internal(report) == pytest.approx(fJ * 1e-3, rel=1e-3), report
 
 
 @needs("yosys")
-def test_yosys_takes_the_macro_as_a_blackbox(files, tmp_path):
+def test_yosys_takes_the_macro_as_a_blackbox(files, known, tmp_path):
     (tmp_path / "top.v").write_text(TOP)
     for ports in (f"read_liberty -overwrite -setattr liberty_cell -lib {files['.lib']}",
+                  f"read_liberty -overwrite -setattr liberty_cell -lib {known[2]}",
                   f"read_verilog -sv {files['_blackbox.sv']}"):
         script = f"{ports}; read_verilog top.v; hierarchy -check -top top; synth -top top; stat"
         code, out = run("yosys", "-p", script, cwd=tmp_path)
