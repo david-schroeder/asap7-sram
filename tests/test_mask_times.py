@@ -10,7 +10,7 @@ from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import openroad
 from asap7_sram.pex import tables
 from asap7_sram.sim import characterize, constraints, cycles, extracted
-from asap7_sram.sim.characterize import CORNERS, SPARE
+from asap7_sram.sim.characterize import CORNERS, SPARE, TYPICAL
 from asap7_sram.sim.cycles import Op
 
 pytestmark = [needs_pdk, needs_sim, pytest.mark.skipif(not openroad.available(), reason="openroad not on PATH"),
@@ -79,3 +79,11 @@ def test_a_mask_at_the_wrong_time_writes_the_wrong_bits(runs, corner, less):
     the right one, because a rising input can need more time than a falling one."""
     r = runs[corner, less]
     assert not r.ok and all(masks(r)) and masks(r) != [{mask} for *_, mask in WRITES], r
+
+
+def test_a_change_of_a_mask_bit_takes_a_little_more_energy_than_one_of_a_data_bit(model):
+    """Both have the same register, but that of a mask bit has the write drivers of two bits after it, 4 columns apart.
+    In a cycle without an access nothing else moves."""
+    r = characterize._charges(extracted.few(model, (0, 2), inputs=True), TYPICAL, 600)
+    assert r["energy of wd_in"] < r["energy of w_mask_in"] < 1.5 * r["energy of wd_in"]
+    assert 0 < r["energy of w_mask_in"] < r["idle"] < r["read"] < r["write"]

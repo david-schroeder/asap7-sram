@@ -246,6 +246,15 @@ FAR, NEAR = 3, 63
 CYCLE = {"TT": 400, "SS": 500, "FF": 340}
 
 
+def test_which_bits_a_mask_bit_writes():
+    """Also if a macro divides them unevenly among its arrays. Then an array has a number of bits for each register."""
+    def left(mask) -> int:
+        return cycles.written(Op(FAR, 0b000111, we=True, mask=0b010), 0b111000, mask)
+
+    assert [cycles.mask_bit((1, 3, 2), b) for b in range(6)] == [0, 1, 1, 1, 2, 2]
+    assert left((1, 3, 2)) == 0b110110 and left((2, 2, 2)) == left(2) == 0b110100 and left(None) == 0b000111
+
+
 def masked(corner: str, mask: int) -> cycles.Result:
     """Bits 0 and 7 are modelled. Both change in turn while the other one is masked, then neither does. With 2 bits per
     mask bit its register is far away, as if it had no room beside the bits: 16.3 um in a bank of 64 x 64."""

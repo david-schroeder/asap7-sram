@@ -5,15 +5,17 @@ A model has everything that one array sees from the pins of the macro:
   * The wires that the top cell of the macro adds, extracted together with all metal of the blocks near them. What they
     share with other nets goes to ground.
   * All other arrays as loads on these wires: their part of each net up to the gates, and these gates.
-  * With banks, the gates in the last bank that put the lines of all banks together. The lines of banks that are not
-    addressed are at the supply.
+  * With banks, the gates in the last bank that put the lines of all banks together, in the array of the same row. The
+    lines of banks that are not addressed are at the supply.
 
 Not in a model: the capacitance that a block's own nets have to wires of the macro that cross the block. Compared with
 simulations of whole macros, of two arrays and of two banks with 16 x 8 cells each, delays are the same within 0.3 %,
-setup and hold within 2.7 ps, and output slews, capacitance, energy and leakage within 3 %.
+setup and hold within 2.7 ps, and output slews, capacitance, energy and leakage within 3 %. For 16 arrays with 16 x 4
+cells each, in two channels, delays are the same within 0.2 %, and so are the transistors on every input.
 """
 import pickle
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import dataclass, field, replace
 
 import klayout.db as kdb
 
@@ -41,12 +43,13 @@ class Channel:
 
 @dataclass(frozen=True)
 class Block:
-    """Equal arrays of a macro: the one that gets clk first, the one that gets it last, and how many there are."""
+    """Equal arrays of a macro: of those with bits the one that gets clk first and the one that gets it last, and how
+    many there are."""
     near: Model
     far: Model
     count: int = 1
     share: float = 1.0  # of all accesses that go to them, less than 1 with banks
-    reach: int = 1  # arrays of a bank that share a bit of w_mask_in
+    registers: dict[str, int] = field(default_factory=dict)  # how many of a bank each shared bit of w_mask_in has
 
     @property
     def places(self) -> tuple[Model, ...]:
@@ -56,7 +59,7 @@ class Block:
 def blocks(built: MacroLayout | Assembly, layout: kdb.Layout, level: str = "nominal") -> list[Block]:
     """Everything that is different in a macro."""
     if isinstance(built, MacroLayout):
-        m = extracted.model(built, layout, level=level)
+        m = _checked(extracted.model(built, layout, level=level), built.cell.name)
         return [Block(m, m)]
     kinds: dict[int, list[Placed]] = {}  # by the number of the cell, the first to get clk first
     for a in sorted(built.arrays, key=built.to_clk):
@@ -67,9 +70,15 @@ def blocks(built: MacroLayout | Assembly, layout: kdb.Layout, level: str = "nomi
         copy = pickle.dumps(extracted.model(same[0].block, layout, level=level))
         alone[i] = pickle.loads(copy)
     wires = channel(built, layout, level)
-    reach = max(1, (built.mask or 1) // built.arrays[0].block.bits)
-    return [Block(*(model(built, wires, alone, a) for a in (same[0], same[-1])), len(same), 1 / built.banks, reach)
-            for same in kinds.values()]
+    shared = Counter(f"w_mask_in[{j}]" for a in built.arrays for j in a.masks)
+    registers = {net: count // built.banks for net, count in shared.items()}
+    out = []
+    for same in kinds.values():
+        used = [a for a in same if any(bit is not None for bit in a.bits)]  # all bits of an array can be spare
+        near = model(built, wires, alone, used[0])
+        far = model(built, wires, alone, used[-1]) if len(used) > 1 else near
+        out.append(Block(near, far, len(same), 1 / built.banks, registers))
+    return out
 
 
 def model(built: Assembly, wires: Channel, alone: dict[int, Model], chosen: Placed) -> Model:
@@ -80,7 +89,7 @@ def model(built: Assembly, wires: Channel, alone: dict[int, Model], chosen: Plac
     for a in built.arrays:
         m = alone[a.block.cell.cell_index()]
         pins = [n for n in a.block.pins if a.prefix + n in wires.of]
-        gates, last = [], a.bank and a.bank.last and a.lower == chosen.lower  # then the outputs of `chosen` are here
+        gates, last = [], a.bank and a.bank.last and a.row == chosen.row  # then the outputs of `chosen` are here
         if last:
             pins += [n for n in a.block.pins if n.startswith("rd_out") and n not in pins]
             lines = {k: {f"line{k}[{b}]" for b in range(a.block.bits)} for k in range(a.bank.index)}
@@ -95,12 +104,15 @@ def model(built: Assembly, wires: Channel, alone: dict[int, Model], chosen: Plac
             of |= {n: n for n in wires.direct.values() if n not in IDEAL}
             whole = join(whole, {n: to for n, to in wires.direct.items() if n.startswith(a.prefix)})
     _add(whole, wires.network, "")
-    whole = join(whole, {n: VDD for n in {*whole.g, *whole.c} if of[n] in quiet})
 
     m = alone[chosen.block.cell.cell_index()]
     bits = tuple(i for i, bit in enumerate(chosen.bits) if bit is not None)
     pins = {f"{x}{b}": chosen.net(f"{name}[{b}]") for x, name in (("wd", "wd_in"), ("rd", "rd_out")) for b in bits}
     pins |= {f"mask{j}": chosen.net(f"w_mask_in[{j}]") for j in replace(m, bits=bits).masks}
+    # A register without bits has the mask bit of others. If those are not in this array, nobody changes it
+    still = dict.fromkeys(quiet, VDD) | {net: GROUND for j in range(len(chosen.masks))
+                                         if (net := chosen.net(f"w_mask_in[{j}]")) not in pins.values()}
+    whole = join(whole, {n: still[of[n]] for n in {*whole.g, *whole.c} if of[n] in still})
 
     first = (m.words - 1).bit_length()  # address bit that picks the bank
     picked = {f"addr_in[{first + i}]": chosen.bank.index >> i & 1 for i in range(chosen.bank.address_bits)
@@ -109,10 +121,22 @@ def model(built: Assembly, wires: Channel, alone: dict[int, Model], chosen: Plac
     def own(names: dict[str, str]) -> dict[str, str]:
         return {k: _named(chosen.prefix, n) for k, n in names.items()}
 
-    return replace(m, network=whole, bits=bits, nodes=own(m.nodes) | pins, amps={b: own(m.amps[b]) for b in bits},
-                   start={_named(chosen.prefix, n): v for n, v in m.start.items()}, of=of,
-                   hidden={k: chosen.net(n) for k, n in m.hidden.items()},
-                   logic=frozenset(chosen.prefix + n for n in m.logic), picked=picked)
+    m = replace(m, network=whole, bits=bits, nodes=own(m.nodes) | pins, amps={b: own(m.amps[b]) for b in bits},
+                start={_named(chosen.prefix, n): v for n, v in m.start.items()}, of=of,
+                hidden={k: chosen.net(n) for k, n in m.hidden.items()},
+                logic=frozenset(chosen.prefix + n for n in m.logic), picked=picked)
+    return _checked(m, f"{chosen.prefix[:-1]} of {built.cell.name}")
+
+
+def _checked(m: Model, about: str) -> Model:
+    """The model, if all inputs of its gates and all outputs have something that drives them. Otherwise there would be
+    results, but of another circuit than the macro. Transistors that only are loads need no driver."""
+    ends = [(m.of[d.g], {m.of[d.d], m.of[d.s]}) for d in m.network.devices]
+    driven = {"clk", *m.picked, *IDEAL, *(p for group in m.pins().values() for p in group)}.union(*(x for _, x in ends))
+    wanted = {gate for gate, others in ends if not others <= IDEAL} | {m.of[m.nodes[f"rd{b}"]] for b in m.bits}
+    if loose := sorted(wanted - driven):
+        raise RuntimeError(f"nothing drives {', '.join(loose)} in the model of {about}")
+    return m
 
 
 def _named(prefix: str, node: str) -> str:
@@ -142,7 +166,7 @@ def channel(built: Assembly, layout: kdb.Layout, level: str = "nominal") -> Chan
     direct, labels = {}, {}
     for a in built.arrays:
         for name in (n for n in a.block.pins if n not in SUPPLIES):
-            crossing = name.startswith((*CROSSING, "line")) and not (name.startswith("w_mask") and a.block.mask > 1)
+            crossing = name.startswith((*CROSSING, "line")) and not (name.startswith("w_mask") and a.block.mask != 1)
             metal = "m4" if crossing else "m3"
             pins[a.prefix + name] = a.rect(a.block.pins[name][0]), metal, a.net(name)
     for name, (rect, metal, _) in pins.items():  # wires can run across a pin of an array. What is on it belongs to that

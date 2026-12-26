@@ -5,6 +5,7 @@ Nodes have the names of access.py: wl{row}_{bit}, PCHB_{bit}, BL{bit}_{column}_{
 """
 import bisect
 from dataclasses import dataclass
+from itertools import accumulate
 
 from .. import macro
 from ..circuits import MUX
@@ -155,11 +156,19 @@ def switching(rows: int) -> list[int]:
     return [r for r in range(rows) if any(r % a == n % a or r // a == n // a for n in (0, rows - 1))]
 
 
-def written(op: Op, old: int, mask: int | None) -> int:
-    """What a write leaves in a word. `mask` is how many bits share a bit of the write mask, or None without one."""
+def mask_bit(mask: int | tuple[int, ...], bit: int) -> int:
+    """Which bit of the write mask a bit of an array has. `mask` is that of macro_layout.logic: how many bits share one,
+    or a number for each of them."""
+    if isinstance(mask, tuple):
+        return next(j for j, end in enumerate(accumulate(mask)) if bit < end)
+    return bit // mask
+
+
+def written(op: Op, old: int, mask: int | tuple[int, ...] | None) -> int:
+    """What a write leaves in a word. `mask` is that of `mask_bit`, or None without a write mask."""
     if not mask:
         return op.data
-    picked = sum(1 << b for b in range((op.data | old).bit_length()) if op.mask >> b // mask & 1)
+    picked = sum(1 << b for b in range((op.data | old).bit_length()) if op.mask >> mask_bit(mask, b) & 1)
     return op.data & picked | old & ~picked
 
 
@@ -177,7 +186,7 @@ def probes(rows: int, bits: tuple[int, ...]) -> list[str]:
 
 
 def judge(w: Waves, ops: list[Op], cycle: float, rows: int, bits: tuple[int, ...], memory: dict[int, int],
-          vdd: float, stop: float, first: float = START, mask: int | None = None) -> Result:
+          vdd: float, stop: float, first: float = START, mask: int | tuple[int, ...] | None = None) -> Result:
     """What happened in a simulation up to `stop`. `memory` is what the real rows held at the start; it is
     changed to what they should hold at the end. Wordlines without real cells can be missing in `w`. `mask` is that of
     `written`."""

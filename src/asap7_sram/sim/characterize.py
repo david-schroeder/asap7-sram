@@ -107,7 +107,7 @@ def survey(blocks: list[Block], start: Start) -> Worst:
         blocks[i].far.pins()[n], max(f.result().values()) + SPARE), apart=True) for (i, n), f in setup.items()}
 
     def longest(m: Model, name: str, times: dict[str, float]) -> tuple[int, ...]:  # some, as the search has steps
-        node = {b: f"wd{b}" if name == "wd_in" else f"mask{b // m.mask}" for b in m.bits}
+        node = {b: f"wd{b}" if name == "wd_in" else f"mask{cycles.mask_bit(m.mask, b)}" for b in m.bits}
         first = {m.nodes[node[b]]: b for b in reversed(m.bits)}
         return tuple(sorted(first[p] for p in sorted(times, key=times.get)[-3:]))
 
@@ -133,8 +133,10 @@ def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, sta
         table = pool.submit(_table, m, c, first.result(), start)
         both = extracted.few(blocks[worst.block].far, tuple(sorted({*worst.bits, worst.split})))
         period = pool.submit(_period, both, c, delay, pulse, start)
-        limits = {n: pool.submit(_constraint, blocks, high, worst, c, n, delay, longer, start)
-                  for n in (*inputs, *((constraints.PICKED,) if m.picked else ()))}
+        limits: dict = {}
+        for n in (*inputs, *((constraints.PICKED,) if m.picked else ())):
+            row = limits["addr_in"] if n == COLUMN and not first.result()["open"] else None
+            limits[n] = pool.submit(_constraint, blocks, high, worst, c, n, delay, longer, start, row)
         energy = pool.submit(_energy, blocks, c, 3 * delay, start)
         clk_to_out, out_slew, checked = table.result()
         limits, (shortest, order) = {n: f.result() for n, f in limits.items()}, period.result()
@@ -173,8 +175,8 @@ def _settings(c: Corner) -> dict:
 
 def _delay(m: Model, c: Corner, clk_slew: float, load: float, cycle: float, count: int | None = None) -> dict:
     """{edge: {"delay": ps, "slew": ps}}, the largest of all bits, for the first `count` cycles of `_sequence` or all of
-    them, and the smallest "split" in mV. The first cycle does not count, because the outputs start in an unknown
-    state."""
+    them, the smallest "split" in mV, and whether the read mux of the column is "open" when clk rises. The first cycle
+    does not count, because the outputs start in an unknown state."""
     ops, memory = _sequence(m)
     ops = ops[:count]
     cycle += 2 * clk_slew + SWING * load
@@ -192,7 +194,9 @@ def _delay(m: Model, c: Corner, clk_slew: float, load: float, cycle: float, coun
                 if at[0]:
                     out[edge]["delay"] = max(out[edge]["delay"], at[0][-1] - edge_time)
                     out[edge]["slew"] = max(out[edge]["slew"], abs(at[2][-1] - at[1][-1]))
-    return out | {"split": min(x.split for x in result.cycles[1:] if x.split is not None)}
+    edge, line = extracted.first_edge(clk_slew) + cycle, f"YB{ops[1].addr % MUX}_{m.bits[0]}"
+    return out | {"split": min(x.split for x in result.cycles[1:] if x.split is not None),
+                  "open": w.at(line, edge) < c.voltage / 2}
 
 
 def _slowest(run: dict) -> float:
@@ -282,18 +286,29 @@ def _search(start: Start, m: Model, c: Corner, name: str, cycle: float, clk_slew
 
 
 def _constraint(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, name: str, delay: float,
-                longer: float, start: Start) -> dict:
+                longer: float, start: Start, row: Future | None = None) -> dict:
     """{"setup": [slew of clk][slew of the input], "hold": the same, "slow setup": [ps, ps with the slowest wires] at
-    AT, "slow hold": the same}"""
+    AT, "slow hold": the same}
+
+    `row` is for the bits that pick the column if clk opens the read mux: the result for those that pick the row. The
+    column could come later than the row then, even after the edge, but would also have to stay for longer. All bits of
+    an address normally come from the same registers. So a shorter setup time than that of the row helps nobody, while
+    the longer hold time would cost buffers. The column gets the setup time of the row, and the hold time that goes with
+    it."""
     register = name in ("we_in", "wd_in", "w_mask_in")  # these need no whole access
     low, middle, high_slew = CONSTRAINT_SLEWS
     out, found_setup = {}, {}
+    if row:
+        out = {kind: row.result()[kind] for kind in ("setup", "slow setup")}
+        found_setup = {(a, b): ps for a, line in zip(CONSTRAINT_SLEWS, out["setup"])
+                       for b, ps in zip(CONSTRAINT_SLEWS, line)}
 
     def place(group: list[Block], i: int, k: int, kind: str) -> Model:
         m, bits = group[i].places[k], worst.data[i].get(name)
-        return replace(m, bits=tuple(b for b in bits[kind] if b in m.bits)) if bits else m
+        # the slowest bits come from another array. If they all are spare ones in this array, its others count
+        return replace(m, bits=tuple(b for b in bits[kind] if b in m.bits) or m.bits) if bits else m
 
-    for kind in ("setup", "hold"):
+    for kind in ("hold",) if row else ("setup", "hold"):
         def search(m: Model, pair: tuple[float, float], access: float, guess=None, about: str = "") -> Future:
             # a hold time is the one that is needed together with the setup time in the views
             setup = {name: found_setup[pair] + SPARE} if kind == "hold" else None
@@ -360,11 +375,11 @@ def _energy(blocks: list[Block], c: Corner, cycle: float, start: Start) -> dict:
             cycle_energy[kind] += block.count * (fJ - c.voltage * r["quiet"] * cycle)
         # A bit goes to one array of every bank, or to some if it is of a mask. What is simulated of it does not depend
         # on the other bits
-        reach = {"wd_in": 1, "w_mask_in": block.reach}
-        for name in data:
-            input_energy[name] += block.count / abreast * reach[name] * found[few][f"energy of {name}"]
         metal = _metal(block.near)
-        longest = {n: max(fF for net, fF in metal.items() if net.startswith(n)) for n in data}
+        places = {n: {net: block.registers.get(net, 1) for net in metal if net.startswith(n)} for n in data}
+        for name, of in places.items():
+            input_energy[name] += (block.count / abreast * sum(of.values()) / len(of)
+                                   * found[few][f"energy of {name}"])
         for name in ("we_in", "addr_in", COLUMN):
             input_energy[name] += block.count * r[f"energy of {name}"]
         input_energy["ce_in"] += block.count * (block.share * r["energy of ce_in"]
@@ -372,9 +387,10 @@ def _energy(blocks: list[Block], c: Corner, cycle: float, start: Start) -> dict:
         for key in (k for k in r if isinstance(k, tuple)):
             kind, name, pin = key
             if name in data:
-                if kind == "wires":  # and the pin with the longest wires has some more
-                    fF = found[few][key] + reach[name] * found[few]["gates", name, pin] / block.share
-                    data[name] = max(data[name], fF + longest[name] - metal[pin])
+                if kind == "wires":  # and of all pins the one with the longest wires and the most registers
+                    each = ((found[few][key] - metal[pin]) / places[name][pin]
+                            + found[few]["gates", name, pin] / block.share)
+                    data[name] = max(data[name], *(metal[net] + n * each for net, n in places[name].items()))
             elif kind == "wires":
                 wires[name, pin] = r[key]  # the same in every model of the macro
             else:
@@ -412,15 +428,16 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
 
     far, near, data, pins = 0, m.words - 1, word(1), m.inputs()
     setup, ramp = 100.0, extracted.SLEW / extracted.FULL
-    # cycles start before the inputs change
-    starts = [extracted.first_edge() + i * cycle - setup - ramp for i in range(len(_KINDS) + 1)]
+
+    def starts(count: int) -> list[float]:  # of the first cycles, before the inputs change
+        return [extracted.first_edge() + i * cycle - setup - ramp for i in range(count)]
 
     def run(ops: list[Op], memory: dict[int, int]):
         result, w = extracted.measure(m, ops, cycle=cycle, memory=dict(memory), setup=setup, hold=None,
                                       loads=(LOAD,) * len(m.bits), **_settings(c))
         if not _right(result):
             raise RuntimeError(f"wrong data at {c}: {result}")
-        return w, [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts[:len(ops)]]
+        return w, [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts(len(ops))]
 
     # One input at a time up and down, without an access
     read, still = Op(far, data), Op(far, data, ce=False)
@@ -438,7 +455,7 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
     # a random one, one bit changes on average, and the column does in all but 1 of MUX cases
     inputs[COLUMN] *= len(pins[COLUMN]) * (1 - 1 / MUX) / (len(pins[COLUMN]) / 2)
 
-    begin = starts[len(ops) - 2]
+    begin = starts(len(ops))[-2]
     quiet = _integral(w, "i(vdd)", begin - calm, begin) / calm
 
     other = {}
@@ -446,7 +463,7 @@ def _charges(m: Model, c: Corner, cycle: float) -> dict[str, float]:
         away = replace(m, picked={p: 1 - value for p, value in m.picked.items()})
         ops = [read, read, read, still, still, read, read]
         _, w = extracted.measure(away, ops, cycle=cycle, setup=setup, hold=None, **_settings(c))
-        away_e = [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts[:7]]
+        away_e = [c.voltage * _integral(w, "i(vdd)", t, t + cycle) for t in starts(len(ops))]
         other = {"other": away_e[2], "energy of ce_in, other": (away_e[3] - away_e[4] + away_e[5] - away_e[6]) / 2}
 
     # Reads and writes, with random data and addresses

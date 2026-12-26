@@ -18,7 +18,7 @@ cycles.py, so that the two can be compared.
 """
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
 import klayout.db as kdb
@@ -65,7 +65,8 @@ class Model:
     cells: int  # bitcells in the layout, with dummies
     fins: tuple[int, int, int]  # of a cell's pull-up, pass-gate and pull-down
     picked: dict[str, int] = field(default_factory=dict)  # further inputs, with the values that pick this array
-    mask: int | None = None  # how many bits of this array share a bit of the write mask, or None without one
+    mask: int | tuple[int, ...] | None = None  # how the bits of this array share those of the write mask, if there is
+    # one, see cycles.mask_bit
 
     @property
     def words(self) -> int:
@@ -79,7 +80,7 @@ class Model:
     @property
     def masks(self) -> tuple[int, ...]:
         """The mask bits of the bits that are simulated."""
-        return tuple(sorted({b // self.mask for b in self.bits})) if self.mask else ()
+        return tuple(sorted({cycles.mask_bit(self.mask, b) for b in self.bits})) if self.mask else ()
 
     def pins(self) -> dict[str, tuple[str, ...]]:
         """All inputs but clk and `picked`, of the bits that are simulated."""
@@ -115,7 +116,7 @@ def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, 
     nodes = {p: p for p in signals}
     amps = {b: {g: find.device("nmos_rvt", g, {f"RDL{b}", f"RDLB{b}"} - {g}).name
                 for g in (f"RDL{b}", f"RDLB{b}")} for b in range(bits)}
-    place = {d.name: d for d in small.devices}
+    place, seen = {d.name: d for d in small.devices}, set()
     for b in range(bits):
         nodes |= {f"rd{b}": f"rd_out[{b}]", f"wd{b}": f"wd_in[{b}]"}
         for kind in ("RDL", "RDLB"):
@@ -124,8 +125,8 @@ def model(built: MacroLayout, layout: kdb.Layout, cell: kdb.Cell | None = None, 
         for line in ("PCHB", "SPCB", "SAE", *(f"{x}{c}" for x in ("YB", "WY") for c in range(MUX))):
             nodes[f"{line}_{b}"] = find.gate(line, y)
         nodes[f"D{b}"] = find.gate(f"D{b}", y)
-        if built.mask and b % built.mask == 0:
-            j = b // built.mask
+        if built.mask and (j := cycles.mask_bit(built.mask, b)) not in seen:
+            seen.add(j)  # and the line of the write drivers has the name of its first bit
             nodes |= {f"mask{j}": f"w_mask_in[{j}]", f"WM{j}": find.gate(f"WM{b}", y)}
         for c in range(MUX):
             for i, r in ((0, 0), (4, rows - 1)):
@@ -317,7 +318,8 @@ def cone(devices: Iterable[Device], of: dict[str, str], nets: set[str], stop: Co
 
 def cut(m: Model, devices: list[Device], pins: Iterable[str], light: Collection[str] = ()) -> Network:
     """These transistors with the wires between them and to `pins`, which are nodes. All others with a gate on one of
-    these wires stay as loads, in a few places for each net. Only the nets of the nodes in `light` get none."""
+    these wires stay as loads, in a few places for each net. Only the nets of the nodes in `light` get none. In a macro
+    of more than two arrays every array has its own places: 16 arrays would seem up to 1 ps faster with common ones."""
     pins, chosen = list(pins), {d.name for d in devices}
     alive = {m.of[n] for d in devices for n in (d.d, d.g, d.s)} | {m.of[p] for p in pins}
     loads = defaultdict(list)
@@ -326,7 +328,7 @@ def cut(m: Model, devices: list[Device], pins: Iterable[str], light: Collection[
         if d.name not in chosen and m.of[d.g] in loaded:
             loads[m.of[d.g], d.model, *_at_rest(m, d)].append(d)
     devices = list(devices)
-    for (_, _, drain, source_), group in loads.items():
+    for (_, _, drain, source_), group in _by_array(loads):
         extent = max(max(v) - min(v) for v in ([d.x for d in group], [d.y for d in group]))
         count = min(LOADS, len(group), 1 + int(extent / APART))
         group.sort(key=lambda d: (d.x, d.y))
@@ -338,6 +340,16 @@ def cut(m: Model, devices: list[Device], pins: Iterable[str], light: Collection[
                      for n in {*net.g, *net.c} - net.fixed if m.of[n] not in alive})
     eliminate(net, TAU, pins)
     return net
+
+
+def _by_array(loads: dict[tuple, list[Device]]) -> Iterator[tuple[tuple, list[Device]]]:
+    """The same groups, but divided where they are of more than two arrays. assembled.py puts "a3_" and so on before the
+    names of the transistors."""
+    for key, group in loads.items():
+        arrays = defaultdict(list)
+        for d in group:
+            arrays[re.match(r"(a\d+_)?", d.name)[0]].append(d)
+        yield from ((key, part) for part in (arrays.values() if len(arrays) > 2 else (group,)))
 
 
 def _at_rest(m: Model, d: Device) -> tuple[str, str]:
