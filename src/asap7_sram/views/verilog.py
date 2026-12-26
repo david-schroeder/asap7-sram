@@ -4,6 +4,7 @@ The model does what FakeRAM's does, cycle by cycle, except where that would hide
   * A write replaces the word. FakeRAM ORs the new data into the old, so there a bit never goes back to 0.
   * If ce_in is unknown, the memory is lost, as with an unknown address. FakeRAM keeps it.
   * Without old_data_on_write, rd_out is unknown after a write instead of showing the word from before.
+And with ce_in low rd_out keeps its value, because the latches at the outputs do. In FakeRAM it is unknown then.
 
 A macro of several copies has a module for one of them, and one that puts them side by side.
 """
@@ -68,7 +69,7 @@ def _memory(m: Macro) -> str:
 
 {mask}   always @(posedge clk) begin
       if (ce_in === 1'b0) begin
-         rd_out <= {m.bits}'bx;
+         // nothing happens, and the latches at the outputs keep rd_out
       end else if (ce_in !== 1'b1 || (^we_in) === 1'bx || (^addr_in) === 1'bx) begin
          // any word may have been written
          for (j = 0; j < {m.words}; j = j + 1)
