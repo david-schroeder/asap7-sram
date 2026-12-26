@@ -1,15 +1,18 @@
 """Does the DRC deck notice what the design rule manual forbids?
 
 Each case damages one copy of a small finished array and names the rules that must fire there. All
-copies sit side by side in one layout, so a single DRC run covers them, plus one undamaged copy.
+copies sit side by side in one layout, so a single DRC run covers them, plus one undamaged copy of each cell.
 Coordinates are nm in the lower left bitcell; negative ones are in the end cells next to it.
+
+CASES use the 6T cell. PORT_CASES use the 2R2W cell, for the rules that the 6T cell does not need: M4 and V3, the LVT
+of the read stacks, and the spacings its contacts and pads are squeezed to.
 """
 import klayout.db as kdb
 import pytest
 from conftest import needs_klayout
 
 from asap7_sram import array, geom, tech
-from asap7_sram.cells import Bitcell111
+from asap7_sram.cells import Bitcell111, Bitcell2R2W
 from asap7_sram.verify import drc
 
 
@@ -92,9 +95,37 @@ CASES = {
     "M3.S.1": [add("m3", -100, 40, -72, 120)],
 }
 
+# M4 over the lower left bitcell: R0BL at y 186 to 210, R1BL at 234 to 258, VDD at 42 to 66
+PORT_CASES = {
+    "SRAM.LVT.ACTIVE.EN.3-4": [cut("lvt", 0, 243, 216, 250)],
+    "LIG.A.1": [cut("lig", 16, 145, 32, 153)],
+    "LIG.LISD.S.7": [add("lig", 80, 174, 86, 177)],
+    "LIG.GATE.S.9B": [add("lig", 108, 179.5, 118, 196.5)],
+    "LIG.GATE.S.10": [add("lig", 125, 196, 140, 200)],
+    "V0.S.1": [add("v0", 99, 240, 117, 258)],
+    "V0.M1.AUX.3": [add("m1", 117, 220, 125, 260)],
+    "M1.S.6": [add("m1", -9, 83, 9, 86)],
+    "M2.S.2": [cut("m2", 22, 102.5, 24, 120.5)],
+    "M2.A.1": [cut("m2", -20, 252, -13, 270), cut("m2", 13, 252, 20, 270)],
+    "M3.S.4": [add("m3", -9, 280, 9, 288)],
+    "V3.W.1": [cut("v3", -9, 186, -4, 210)],
+    "V3.M3.EN.1": [cut("m3", -9, 212, 9, 216)],
+    "V3.M4.EN.2": [cut("m4", 12, 186, 60, 210)],
+    "V3.AUX.1": [cut("m4", 5, 186, 60, 210)],
+    "V3.M4.AUX.2": [add("m4", -30, 210, 30, 218)],
+    "M4.W.1": [cut("m4", 50, 186, 100, 190)],
+    "M4.S.1": [add("m4", 100, 214, 160, 230)],
+    "M4.S.2": [cut("m4", 50, 186, 70, 210)],
+    "M4.AUX.1": [add("m4", 100, 100, 160, 124)],
+    "M4.AUX.2": [add("m4", 100, 114, 160, 138), cut("m4", 90, 42, 170, 66)],
+}
+SETS = {"": (Bitcell111, CASES), "2r2w ": (Bitcell2R2W, PORT_CASES)}
+ALL = {prefix + rule: (bitcell, changes) for prefix, (bitcell, cases) in SETS.items()
+       for rule, changes in {"undamaged": [], **cases}.items()}
 
-def damaged(ly, name, changes):
-    top = array.array(ly, Bitcell111, 2, 2, dummies=0)
+
+def damaged(ly, name, bitcell, changes):
+    top = array.array(ly, bitcell, 2, 2, dummies=0)
     cell = ly.create_cell(name)
     cell.copy_tree(top)
     ly.prune_cell(top.cell_index(), -1)
@@ -102,7 +133,7 @@ def damaged(ly, name, changes):
     for layer, (x0, y0, x1, y1), adding in changes:
         shapes = cell.shapes(ly.layer(*tech.LAYERS[layer]))
         before = kdb.Region(shapes)
-        dx, dy = Bitcell111.ROW_END, Bitcell111.COL_END
+        dx, dy = bitcell.ROW_END, bitcell.COL_END
         box = kdb.Region(kdb.Box(*(geom.dbu(v) for v in (x0 + dx, y0 + dy, x1 + dx, y1 + dy))))
         after = before + box if adding else before - box
         after.merge()
@@ -116,8 +147,8 @@ def damaged(ly, name, changes):
 def fired(tmp_path_factory):
     """Case name -> set of rules that fired on its copy."""
     ly = geom.new_layout()
-    names, pitch, per_line = ["undamaged", *CASES], 2000, 8
-    cells = [damaged(ly, n, CASES.get(n, [])) for n in names]
+    names, pitch, per_line = list(ALL), 2016, 8  # a multiple of 48, or M4 would leave its tracks
+    cells = [damaged(ly, n, *case) for n, case in ALL.items()]
     top = ly.create_cell("deck_test")
     for i, cell in enumerate(cells):
         at = kdb.Vector(geom.dbu(pitch * (i % per_line)), geom.dbu(pitch * (i // per_line)))
@@ -130,11 +161,12 @@ def fired(tmp_path_factory):
 
 
 @needs_klayout
-def test_undamaged_copy_is_clean(fired):
-    assert fired["undamaged"] == set()
+@pytest.mark.parametrize("prefix", SETS)
+def test_undamaged_copy_is_clean(fired, prefix):
+    assert fired[prefix + "undamaged"] == set()
 
 
 @needs_klayout
-@pytest.mark.parametrize("rule", CASES)
-def test_deck_notices(fired, rule):
-    assert rule in fired[rule]
+@pytest.mark.parametrize("name", [n for n in ALL if not n.endswith("undamaged")])
+def test_deck_notices(fired, name):
+    assert name.split()[-1] in fired[name]

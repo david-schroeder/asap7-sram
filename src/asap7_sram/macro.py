@@ -12,6 +12,7 @@ from .cells import Bitcell, load_block, periphery, wl_driver
 from .cells.bitcell import reference_devices
 from .circuits import MUX
 from .geom import Canvas, dbu
+from .ports import SINGLE
 
 COLUMN_BLOCKS = ("precharge", "write_mux", "read_mux", "sense_amp", "write_driver")
 _METALS = ("m1", "m2", "m3", "m4")
@@ -36,6 +37,8 @@ def datapath(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, m
     words of cols / MUX bits. With `masked`, WM of a bit has to be high to write it."""
     if cols < MUX or cols % MUX:
         raise ValueError(f"columns must be a multiple of {MUX}")
+    if bitcell.TYPE.ports != SINGLE.ports:
+        raise ValueError(f"{bitcell.NAME} has ports of its own for reads, and there are no circuits for those yet")
     lines = predecode(rows)
     c = Canvas(layout, f"datapath_{rows}x{cols}{'_masked' if masked else ''}")
 

@@ -12,17 +12,19 @@ Nothing has been measured on silicon, and the PDK is a predictive one that nobod
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
+| Cells with more ports | 1R1W, 108 × 297 nm (0.0321 µm², 1.38 times the 6T cell), 2R1W, 108 × 378 nm (0.0408 µm², 1.75 times), and 2R2W, 216 × 297 nm (0.0642 µm², 2.75 times), with real ports that all work at the same time. Only cells and arrays so far, no circuits around them |
 | Array | any even number of rows and columns, with dummy cells, edge cells, well taps and M3 supply straps |
 | Example | 64 × 32 bits: 7.45 × 7.45 µm for the array alone, 9.56 × 8.86 µm with all circuits |
 | Write mask | optional, one bit of it for every bit of data or for a group of bits, as `w_mask_in` like in FakeRAM; makes the circuits 54 nm wider, and with a bit for every bit of data each array of a macro with banks 0.43 µm |
 | Macro | 64 words × 8 bits: 5.56 × 9.73 µm. Larger ones split each word over 1, 2, 4 or 8 arrays of up to 128 × 72 |
 | Large macros | 256 × 23: 21.5 × 14.8 µm, 256 × 57: 21.5 × 33.6 µm, 256 × 120: 43.1 × 34.1 µm, 256 × 122: 43.1 × 35.8 µm, 512 × 72 with a mask bit for every 9 bits: 35.5 × 39.2 µm. DRC clean, and LVS matches |
-| More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 36.2 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.7 µm. DRC clean, and LVS matches |
+| More words | 2 or 4 banks of 1 or 2 arrays, of 64 rows as long as that is enough. 512 × 32: 21.5 × 36.2 µm, 1024 × 32: 43.1 × 36.7 µm, 2048 × 32: 70.8 × 36.2 µm. DRC clean, and LVS matches |
 | Clock to output | 211 ps at TT, 250 ps at SS, 183 ps at FF, 0.7 V; with `--rvt` 243, 291 and 208 ps |
 | The same for 256 words | 303 ps at TT, 356 ps at SS, 264 ps at FF for one array of 64 × 60, without the wires between the arrays; with `--rvt` 344, 408 and 296 ps |
 | The same for 512 words | 357 ps at TT, 422 ps at SS, 308 ps at FF for one array of 128 × 72; with `--rvt` 394, 470 and 338 ps |
-| The same with banks | 355 ps at TT, 422 ps at SS, 306 ps at FF for 512 × 32, 377, 450 and 324 ps for 1024 × 32, and 459, 549 and 396 ps for 2048 × 32, from the pin for clk on |
-| Shortest cycle | 285 ps at TT, 340 ps at SS, 240 ps at FF, 0.7 V; 365, 420 and 325 ps for one array of 64 × 60, 425, 480 and 385 ps for 128 × 72 |
+| The same with banks | 314 ps at TT, 369 ps at SS, 273 ps at FF for 512 × 32, 331, 390 and 288 ps for 1024 × 32, and 393, 463 and 342 ps for 2048 × 32, from the pin for clk on; with `--rvt` 359, 380 and 443 ps at TT |
+| Shortest cycle | 295 ps at TT, 355 ps at SS, 250 ps at FF, 0.7 V, with less than 20 mV left of the access before; 365, 420 and 325 ps for one array of 64 × 60, 425, 480 and 385 ps for 128 × 72 |
+| Setup of the address | 43 ps at TT for 64 × 4, without margin. The read mux follows the two column bits before the clock edge, so they need more than in earlier versions, and more in larger arrays |
 | Leakage | 72 nA at TT for the control logic and output latches of 64 × 8, 22 nA with `--rvt`; without the array and the circuits next to it |
 | DRC | arrays with all circuits clean, outline included, checked up to 64 × 228 and 128 × 72 |
 | LVS | arrays with all circuits match, wells and substrate included, checked up to 64 × 228 and 128 × 72 |
@@ -42,7 +44,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ```
 asram bitcell    # build the bitcell and a tile, run DRC and LVS
-asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS
+asram array --rows 16 --cols 32   # build a finished array, run DRC and LVS; --cell 1r1w, 2r1w or 2r2w for more ports
 asram block precharge --units 8   # the same for a block next to the array
 asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128 rows; --masked for a write mask
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
@@ -122,7 +124,8 @@ in this design, because the flow found no place for them at 45 %.
 5. ~~First macro: 64 × 8, 4:1 column mux~~
 6. ~~LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts~~
 7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, ~~control logic for 128 rows
-   and for write masks~~, ~~a timing chosen by size~~, other column muxes, and one read plus one write per cycle
+   and for write masks~~, ~~a timing chosen by size~~, other column muxes
+8. Several ports: ~~1R1W, 2R1W and 2R2W cells and arrays~~, then local sensing, control logic and views for them
 
 ## Limits of the checks
 

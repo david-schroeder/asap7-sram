@@ -1,33 +1,44 @@
-"""6T bitcells.
+"""The contract every bitcell keeps, and the 6T cell.
 
-Contract every bitcell keeps, so that the array and periphery do not care which one they get:
+The contract, so that the array and periphery do not care which cell they get:
+  * TYPE is its schematic, with the ports and the names of their wordlines and bitlines (see ports.py)
   * origin at the lower left, WIDTH along the bitline (x), HEIGHT along the wordline (y)
   * tiles by mirroring: odd rows are flipped in x, odd columns in y
-  * the wordline crosses the cell vertically; BL, BLB, VDD and VSS cross it horizontally on M2,
-    centred on the y positions in RAILS
+  * wordlines cross the cell vertically, each on the metal and centred on the x position in WORDLINES
+  * bitlines, VDD and VSS cross it horizontally on M2, centred on the y positions in RAILS
+  * bitlines that find no room on M2 end on a piece of M3, and the array joins those on M4 (see array.m4_tracks).
+    LANDINGS gives its x, and the lowest and highest y for the centre of the M4 wire. Such a cell also has VDD on
+    M3 at x = VDD_M3 instead of on M2
   * shapes shared with a neighbour are drawn in full, crossing the cell edge
 
 Each bitcell also brings the cells that finish an array around it. Their origin is the array corner
 or edge they touch, and they extend from there towards negative x (row_end), negative y (col_end) or
 both (corner). The other sides of the array use mirrored copies.
-  * row_end closes a column's diffusions, holds its well and substrate taps, and lets BL, BLB, VDD and
-    VSS through on M2. It joins the supplies of all columns on M3. With tie=True it also ties BL and
-    BLB to VDD, for dummy columns.
-  * col_end closes a row's gates and lets the wordline through on M1. With tie=True it ties the
-    wordline to VSS, for dummy rows.
+  * row_end closes a column's diffusions, holds its well and substrate taps, and lets everything in RAILS
+    through on M2. It joins the supplies of all columns on M3. With tie=True it also ties the bitlines, for
+    dummy columns: those of read ports to VSS, so that no current flows when their wordline opens, and all
+    others to VDD.
+  * col_end closes a row's gates and lets the wordlines through. With tie=True it ties them to VSS, for
+    dummy rows.
 """
 import klayout.db as kdb
 
 from .. import tech
 from ..geom import Canvas
+from ..ports import SINGLE, CellType
 
 
 class Bitcell:
     NAME: str
+    TYPE: CellType
     FINS: tuple[int, int, int]  # pull-up, pass-gate, pull-down
     WIDTH: float
     HEIGHT: float
     RAILS: dict[str, tuple[float, ...]]
+    WORDLINES: dict[str, tuple[str, float]]
+    LANDINGS: dict[str, tuple[float, float, float]] = {}
+    VDD_M3: float | None = None
+    SWAPS = False  # upside down it is the same cell with BL and BLB swapped, so arrays may name column 0 either way
     ROW_END: float  # width of row_end and corner
     COL_END: float  # height of col_end and corner
     STRAPS: dict[str, float]  # M3 supply centre lines in row_end
@@ -61,10 +72,13 @@ class Bitcell111(Bitcell):
     """
 
     NAME = "bitcell_111"
+    TYPE = SINGLE
     FINS = (1, 1, 1)
     WIDTH = 2 * tech.CPP
     HEIGHT = 8 * tech.FIN_PITCH
     RAILS = {"VSS": (0, 216), "BL": (54,), "VDD": (108,), "BLB": (162,)}
+    WORDLINES = {"WL": ("m1", 54)}
+    SWAPS = True
     ROW_END = 3 * tech.CPP
     COL_END = 2 * tech.FIN_PITCH
     STRAPS = {"VDD": -54, "VSS": -126}
@@ -214,21 +228,20 @@ class Bitcell111(Bitcell):
 def reference_devices(bitcell: type[Bitcell], rows: int, cols: int,
                       dummy_rows: int = 0, dummy_cols: int = 0) -> tuple[list, list[str]]:
     """Intended netlist of rows x cols cells as (devices, pins), for LVS. The dummy rows and columns
-    on each side have their wordline tied to VSS and their bitlines tied to VDD."""
+    on each side have their wordlines and bitlines tied as the contract says."""
     from ..verify.lvs import Mos
 
-    pu, pg, pd = bitcell.FINS
+    kind = bitcell.TYPE
+    tied = {bl: "VSS" if p.kind == "r" else "VDD" for p in kind.ports for bl in p.bls}
     devices = []
     for r in range(-dummy_rows, rows + dummy_rows):
         for c in range(-dummy_cols, cols + dummy_cols):
-            wl = f"WL{r}" if 0 <= r < rows else "VSS"
-            bl, blb = (f"BL{c}", f"BLB{c}") if 0 <= c < cols else ("VDD", "VDD")
-            q, qb = f"Q{r}_{c}", f"QB{r}_{c}"
-            devices += [
-                Mos("pmos_sram", q, qb, "VDD", pu), Mos("pmos_sram", qb, q, "VDD", pu),
-                Mos("nmos_sram", q, qb, "VSS", pd), Mos("nmos_sram", qb, q, "VSS", pd),
-                Mos("nmos_sram", bl, wl, q, pg), Mos("nmos_sram", blb, wl, qb, pg),
-            ]
-    pins = [f"WL{r}" for r in range(rows)]
-    pins += [f"{n}{c}" for c in range(cols) for n in ("BL", "BLB")]
+            nets = {"VDD": "VDD", "VSS": "VSS"}
+            nets.update({wl: f"{wl}{r}" if 0 <= r < rows else "VSS" for wl in kind.wls})
+            nets.update({bl: f"{bl}{c}" if 0 <= c < cols else tied[bl] for bl in kind.bls})
+            for m in kind.devices():
+                d, g, s = (nets.get(n, f"{n}{r}_{c}") for n in (m.d, m.g, m.s))
+                devices.append(Mos(m.model, d, g, s, m.nfin))
+    pins = [f"{wl}{r}" for r in range(rows) for wl in kind.wls]
+    pins += [f"{bl}{c}" for c in range(cols) for bl in kind.bls]
     return devices, pins + ["VDD", "VSS"]
