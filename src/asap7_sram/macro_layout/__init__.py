@@ -44,7 +44,7 @@ ITERATIONS = 10  # of the router. Placements that can be routed took up to 9
 # Round numbers that nobody can take for results, until the macro has been simulated with its wires
 _NO_TIMING = views.Timing(
     slews=(0.01, 0.1), loads=(0.001, 0.01), clk_to_out=((1.0, 1.0), (1.0, 1.0)), out_slew=(0.1, 0.1),
-    setup=dict.fromkeys(views.INPUTS, 1.0), hold=dict.fromkeys(views.INPUTS, 1.0), min_period=10.0)
+    setup={}, hold={}, min_period=10.0)
 _NO_POWER = views.Power(leakage=1.0, cycle_energy=1.0, input_energy=1.0, clk_cap=0.01, input_cap=0.01)
 
 
@@ -152,7 +152,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
     else:
         raise ValueError(f"the control logic does not fit into {MOST_ROWS} rows")
 
-    c = Canvas(layout, name or views.name(rows * MUX, bits, mask))
+    c = Canvas(layout, name or views.name(rows * MUX, bits, mask, lvt))
     _place_datapath(c, datapath, plan, mask)
     _place_cells(c, plan, parts, placed)
     _fill_gaps(c, datapath, plan)
@@ -226,7 +226,8 @@ def description(built: MacroLayout) -> views.Macro:
     """What the views need to know. Outline and pins are those of the layout, all timing and power is made up."""
     m = views.Macro(built.cell.name, built.words, built.bits, built.width, built.height, (), _NO_TIMING, _NO_POWER,
                     made_up="all timing and power", mask=built.mask)
-    return replace(m, pins=tuple(views.Pin(n, built.pins[n]) for n in m.pin_names()))
+    times = replace(_NO_TIMING, setup=dict.fromkeys(m.data_inputs, 1.0), hold=dict.fromkeys(m.data_inputs, 1.0))
+    return replace(m, timing=times, pins=tuple(views.Pin(n, built.pins[n]) for n in m.pin_names()))
 
 
 def _supplies(plan: Floorplan) -> Iterator[tuple[str, str, Rect]]:

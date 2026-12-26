@@ -11,8 +11,8 @@ from test_pdk_baseline import SDT_PAST_ACTIVE
 from asap7_sram import control
 from asap7_sram.control import Timing
 from asap7_sram.macro import predecode
-from asap7_sram.sim import access, models
-from asap7_sram.sim.access import Op
+from asap7_sram.sim import access, cycles, models
+from asap7_sram.sim.cycles import Op
 
 ROWS = (4, 8, 16, 32, 64, 128)
 SIZES = [(rows, cols) for rows in ROWS for cols in (32, 72)]
@@ -269,7 +269,7 @@ def inputs():
 each = pytest.mark.parametrize("corner", CYCLE)
 
 
-def comfortable(r: access.Result, split: float = 100) -> bool:
+def comfortable(r: cycles.Result, split: float = 100) -> bool:
     return r.ok and min(c.split for c in r.cycles if c.split is not None) > split and min(r.margins.values()) > 0
 
 

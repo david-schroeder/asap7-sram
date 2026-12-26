@@ -1,0 +1,230 @@
+{
+ "fingerprint": {
+  "layout": "bbdcfe0a5f56ed1f",
+  "transistor cards": "29e4ed2d4eedac4b",
+  "capacitance table": "32a117e5e866d3de",
+  "sense amplifier offset": "773a15ec53a8a09e",
+  "pex/extract.py": "241933159761f056",
+  "pex/process.py": "5e2d1932a4901d51",
+  "pex/reduce.py": "a24bf6c3dc4a5a0e",
+  "pex/tables.py": "11c0c85b5003eb19",
+  "sim/assembled.py": "b01327f23df8183f",
+  "sim/characterize.py": "f15832f19bb3a982",
+  "sim/constraints.py": "01e17c302a49ee8b",
+  "sim/cycles.py": "ffcc5b94b2929f36",
+  "sim/extracted.py": "be8d6852b301cc80",
+  "sim/ngspice.py": "50b106d67cd45ff9"
+ },
+ "corners": {
+  "TT": {
+   "conditions": {
+    "process": "TT",
+    "voltage": 0.7,
+    "temperature": 25.0
+   },
+   "clk_to_out": [[267.0, 269.4, 273.5, 280.8, 294.7, 322.0, 376.3], [267.9, 270.3, 274.4, 281.7, 295.6, 322.9, 377.2], [270.0, 272.4, 276.5, 283.8, 297.7, 324.9, 379.3], [273.8, 276.2, 280.3, 287.6, 301.4, 328.7, 383.1], [278.7, 281.1, 285.2, 292.5, 306.4, 333.6, 388.0], [284.1, 286.5, 290.6, 297.9, 311.7, 339.0, 393.4], [289.0, 291.4, 295.5, 302.8, 316.7, 344.0, 398.3]],
+   "out_slew": [10.91, 14.29, 20.95, 36.13, 67.07, 129.9, 256.4],
+   "setup": {
+    "ce_in": [[31.47, 48.17, 78.69], [35.21, 50.95, 82.43], [63.87, 80.58, 111.1]],
+    "we_in": [[9.34, 21.62, 42.64], [3.102, 9.584, 26.25], [31.68, 41.07, 53.38]],
+    "addr_in": [[60.11, 76.81, 105.5], [50.89, 66.63, 96.26], [44.45, 59.22, 87.89]],
+    "wd_in": [[5.237, 17.52, 37.09], [-1.0, 5.481, 22.15], [27.66, 35.11, 48.88]],
+    "addr_in[1:0]": [[21.96, 38.58, 67.25], [10.81, 28.4, 58.03], [2.514, 19.14, 47.8]]
+   },
+   "hold": {
+    "ce_in": [[-2.975, 0.6934, 19.46], [8.101, 1.619, 14.58], [29.36, 12.73, -3.951]],
+    "we_in": [[14.79, 7.261, 19.42], [29.48, 24.85, 34.11], [56.29, 52.63, 54.64]],
+    "addr_in": [[26.51, 11.65, -9.521], [44.99, 31.1, 7.023], [75.58, 60.73, 35.69]],
+    "wd_in": [[38.14, 30.69, 24.49], [51.06, 44.58, 42.73], [77.79, 74.21, 76.71]],
+    "addr_in[1:0]": [[25.1, 12.17, 22.73], [43.66, 29.77, 31.62], [74.25, 59.4, 41.75]]
+   },
+   "min_period": 366.1,
+   "min_high": 69.12,
+   "min_low": 164.7,
+   "cycle_energy": {
+    "read": 499.0,
+    "write": 568.7,
+    "idle": 51.55
+   },
+   "input_energy": {
+    "ce_in": 3.913,
+    "we_in": 2.482,
+    "addr_in": 6.028,
+    "wd_in": 4.283,
+    "addr_in[1:0]": 21.15
+   },
+   "caps": {
+    "clk": 23.51,
+    "we_in": 2.774,
+    "ce_in": 2.923,
+    "addr_in": 2.781,
+    "wd_in": 0.683
+   },
+   "leakage": 0.304,
+   "checks": {
+    "slowest slew and largest load": [398.3, 397.9],
+    "slow wires": [276.5, 317.5],
+    "order of the control lines": {
+     "precharge off before wordline on": 26.62,
+     "read mux off before sense amplifier on": 7.108,
+     "read mux off before write mux on": 25.83,
+     "wordline off before read mux on again": 26.05,
+     "wordline off before precharge on": 27.36,
+     "write mux off before precharge on": 19.72,
+     "sense amplifier off before sense precharge on": 49.98,
+     "cell flipped before write mux or wordline off": 40.16
+    },
+    "setup of ce_in, slow wires": [50.95, 54.82],
+    "setup of we_in, slow wires": [9.584, 11.52],
+    "setup of addr_in, slow wires": [66.63, 72.43],
+    "setup of wd_in, slow wires": [5.481, 5.481],
+    "setup of addr_in[1:0], slow wires": [28.4, 26.95],
+    "hold of ce_in, slow wires": [1.619, 3.553],
+    "hold of we_in, slow wires": [24.85, 28.72],
+    "hold of addr_in, slow wires": [31.1, 36.9],
+    "hold of wd_in, slow wires": [44.58, 53.28],
+    "hold of addr_in[1:0], slow wires": [29.77, 35.57]
+   }
+  },
+  "SS": {
+   "conditions": {
+    "process": "SS",
+    "voltage": 0.63,
+    "temperature": 100.0
+   },
+   "clk_to_out": [[388.3, 391.9, 398.1, 409.2, 430.4, 472.3, 555.9], [389.2, 392.8, 399.0, 410.1, 431.3, 473.3, 556.8], [391.3, 394.9, 401.1, 412.2, 433.5, 475.4, 558.9], [395.6, 399.2, 405.3, 416.5, 437.7, 479.6, 563.2], [402.3, 405.9, 412.1, 423.2, 444.4, 486.3, 569.9], [410.6, 414.2, 420.3, 431.5, 452.7, 494.6, 578.2], [419.6, 423.1, 429.3, 440.5, 461.7, 503.6, 587.2]],
+   "out_slew": [16.34, 20.92, 31.53, 54.6, 101.8, 197.5, 390.0],
+   "setup": {
+    "ce_in": [[48.51, 66.99, 110.5], [50.32, 69.77, 112.4], [84.62, 103.1, 144.7]],
+    "we_in": [[17.7, 34.73, 63.56], [10.66, 18.99, 44.92], [39.64, 52.32, 71.0]],
+    "addr_in": [[94.49, 115.0, 149.2], [87.23, 101.1, 136.3], [77.01, 91.86, 122.7]],
+    "wd_in": [[13.19, 30.63, 59.46], [4.704, 14.89, 40.81], [33.29, 46.37, 66.5]],
+    "addr_in[1:0]": [[35.59, 52.3, 82.81], [22.67, 38.41, 69.89], [8.819, 23.59, 56.04]]
+   },
+   "hold": {
+    "ce_in": [[-4.555, -3.385, 21.98], [5.875, 1.245, 17.91], [34.54, 19.76, 3.08]],
+    "we_in": [[21.45, 15.77, 33.32], [39.84, 37.06, 55.58], [79.7, 75.95, 93.51]],
+    "addr_in": [[35.99, 21.21, -3.746], [58.25, 42.51, 16.58], [101.7, 86.95, 60.06]],
+    "wd_in": [[44.91, 39.32, 47.93], [59.69, 55.06, 68.02], [99.46, 95.8, 114.6]],
+    "addr_in[1:0]": [[33.77, 20.85, 29.55], [56.03, 42.15, 42.15], [99.51, 86.59, 64.84]]
+   },
+   "min_period": 543.0,
+   "min_high": 100.3,
+   "min_low": 244.3,
+   "cycle_energy": {
+    "read": 386.8,
+    "write": 440.7,
+    "idle": 40.39
+   },
+   "input_energy": {
+    "ce_in": 3.124,
+    "we_in": 1.946,
+    "addr_in": 4.63,
+    "wd_in": 3.33,
+    "addr_in[1:0]": 16.45
+   },
+   "caps": {
+    "clk": 22.47,
+    "we_in": 2.702,
+    "ce_in": 2.851,
+    "addr_in": 2.709,
+    "wd_in": 0.6473
+   },
+   "leakage": 2.878,
+   "checks": {
+    "slowest slew and largest load": [587.2, 586.5],
+    "slow wires": [401.1, 456.6],
+    "order of the control lines": {
+     "precharge off before wordline on": 43.98,
+     "read mux off before sense amplifier on": 11.89,
+     "read mux off before write mux on": 43.76,
+     "wordline off before read mux on again": 51.52,
+     "wordline off before precharge on": 54.18,
+     "write mux off before precharge on": 36.67,
+     "sense amplifier off before sense precharge on": 80.81,
+     "cell flipped before write mux or wordline off": 55.21
+    },
+    "setup of ce_in, slow wires": [69.77, 75.57],
+    "setup of we_in, slow wires": [18.99, 20.92],
+    "setup of addr_in, slow wires": [101.1, 111.3],
+    "setup of wd_in, slow wires": [14.89, 16.82],
+    "setup of addr_in[1:0], slow wires": [38.41, 38.41],
+    "hold of ce_in, slow wires": [1.245, 5.112],
+    "hold of we_in, slow wires": [37.06, 42.86],
+    "hold of addr_in, slow wires": [42.51, 49.76],
+    "hold of wd_in, slow wires": [55.06, 63.76],
+    "hold of addr_in[1:0], slow wires": [42.15, 49.4]
+   }
+  },
+  "FF": {
+   "conditions": {
+    "process": "FF",
+    "voltage": 0.77,
+    "temperature": 0.0
+   },
+   "clk_to_out": [[201.0, 202.7, 205.7, 211.0, 220.8, 240.2, 278.6], [202.0, 203.7, 206.6, 211.9, 221.8, 241.1, 279.5], [203.9, 205.6, 208.6, 213.9, 223.7, 243.0, 281.5], [206.9, 208.6, 211.5, 216.8, 226.7, 246.0, 284.4], [210.3, 212.0, 215.0, 220.2, 230.1, 249.4, 287.9], [213.6, 215.3, 218.2, 223.5, 233.4, 252.7, 291.1], [215.3, 217.0, 220.0, 225.3, 235.1, 254.4, 292.9]],
+   "out_slew": [8.368, 10.94, 15.7, 26.75, 49.42, 95.43, 188.2],
+   "setup": {
+    "ce_in": [[21.74, 34.74, 54.23], [27.34, 39.37, 57.89], [56.08, 67.15, 86.64]],
+    "we_in": [[6.086, 15.07, 32.38], [0.2506, 4.88, 17.84], [25.21, 30.81, 36.52]],
+    "addr_in": [[39.81, 52.73, 77.85], [32.36, 46.25, 68.47], [31.47, 44.4, 67.58]],
+    "wd_in": [[1.983, 10.96, 28.28], [-3.852, 0.7778, 13.74], [21.19, 24.85, 30.56]],
+    "addr_in[1:0]": [[16.57, 29.49, 52.6], [7.272, 21.16, 45.23], [4.535, 17.46, 42.5]]
+   },
+   "hold": {
+    "ce_in": [[-1.708, 1.96, 21.53], [7.516, 1.034, 17.7], [21.77, 6.59, -3.004]],
+    "we_in": [[9.608, 3.93, 14.26], [20.6, 17.82, 27.18], [38.23, 34.49, 33.69]],
+    "addr_in": [[21.22, 8.212, -1.851], [35.99, 23.95, 10.99], [55.48, 42.47, 28.54]],
+    "wd_in": [[32.96, 29.29, 19.39], [44.11, 39.48, 33.92], [61.58, 59.85, 58.64]],
+    "addr_in[1:0]": [[20.21, 7.21, 16.31], [34.99, 22.95, 24.8], [54.47, 41.47, 31.72]]
+   },
+   "min_period": 268.1,
+   "min_high": 52.15,
+   "min_low": 120.6,
+   "cycle_energy": {
+    "read": 644.9,
+    "write": 736.1,
+    "idle": 65.89
+   },
+   "input_energy": {
+    "ce_in": 5.036,
+    "we_in": 3.242,
+    "addr_in": 7.97,
+    "wd_in": 5.569,
+    "addr_in[1:0]": 27.49
+   },
+   "caps": {
+    "clk": 25.06,
+    "we_in": 2.898,
+    "ce_in": 3.048,
+    "addr_in": 2.905,
+    "wd_in": 0.7452
+   },
+   "leakage": 0.3152,
+   "checks": {
+    "slowest slew and largest load": [292.9, 292.6],
+    "slow wires": [208.6, 241.5],
+    "order of the control lines": {
+     "precharge off before wordline on": 16.83,
+     "read mux off before sense amplifier on": 2.808,
+     "read mux off before write mux on": 15.21,
+     "wordline off before read mux on again": 10.68,
+     "wordline off before precharge on": 11.46,
+     "write mux off before precharge on": 9.589,
+     "sense amplifier off before sense precharge on": 33.03,
+     "cell flipped before write mux or wordline off": 33.33
+    },
+    "setup of ce_in, slow wires": [39.37, 43.24],
+    "setup of we_in, slow wires": [4.88, 4.88],
+    "setup of addr_in, slow wires": [46.25, 50.11],
+    "setup of wd_in, slow wires": [0.7778, 0.7778],
+    "setup of addr_in[1:0], slow wires": [21.16, 19.71],
+    "hold of ce_in, slow wires": [1.034, 2.968],
+    "hold of we_in, slow wires": [17.82, 21.69],
+    "hold of addr_in, slow wires": [23.95, 29.75],
+    "hold of wd_in, slow wires": [39.48, 48.18],
+    "hold of addr_in[1:0], slow wires": [22.95, 26.82]
+   }
+  }
+ }
+}

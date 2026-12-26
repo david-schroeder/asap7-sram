@@ -9,7 +9,9 @@ Lengths are nm, with the lower left corner of the outline at (0, 0). Everything 
 the FakeRAM Liberty files: ns, pF, V, uW and pJ.
 """
 import math
+import re
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +29,7 @@ M4_LENGTH = 84  # 0.002 um2 at minimum width, the area rule of the technology LE
 PDN_PITCH, PDN_STRIPE = 5400, 120
 
 INPUTS = ("we_in", "ce_in", "addr_in", "wd_in")
+CYCLES = {"read": "(ce_in & !we_in)", "write": "(ce_in & we_in)", "idle": "(!ce_in)"}  # kinds, as Liberty conditions
 SUPPLIES = {"VDD": "POWER", "VSS": "GROUND"}
 Table = tuple[tuple[float, ...], ...]
 
@@ -39,29 +42,43 @@ class Pin:
 
 @dataclass(frozen=True)
 class Timing:
-    """Transitions are 20 to 80 % of the supply, delays and constraints count at 50 %. Give the worse of
-    rise and fall."""
+    """Transitions are 10 to 90 % of the supply, as in the ASAP7 standard cell libraries, where FakeRAM has 20 to
+    80 %. Delays and constraints count at 50 %. Give the worse of rise and fall."""
     slews: tuple[float, ...]  # ns, input transitions of the tables
     loads: tuple[float, ...]  # pF, output loads of the tables
     clk_to_out: Table  # ns, [slew of clk][load]
     out_slew: tuple[float, ...]  # ns, [load]
-    setup: dict[str, float | Table]  # ns for each of INPUTS; a table is [slew of clk][slew of the pin]
+    # ns for each of Macro.data_inputs; a table is [slew of clk][slew of the pin]. The lowest bits of a bus can have
+    # their own as "addr_in[1:0]", then also in `hold` and Power.input_energy, and the name alone means the other bits
+    setup: dict[str, float | Table]
     hold: dict[str, float | Table]
     min_period: float  # ns
+    constraint_slews: tuple[float, ...] = ()  # ns, transitions of the tables in setup and hold if not `slews`
+    min_high: float | None = None  # ns that clk has to stay high, and low
+    min_low: float | None = None
+
+    @property
+    def constraint_index(self) -> tuple[float, ...]:
+        return self.constraint_slews or self.slews
 
     def constraint(self, kind: str, pin: str) -> Table:
-        value = getattr(self, kind)["wd_in" if pin == "w_mask_in" else pin]  # it has the same register
-        n = len(self.slews)
+        value = getattr(self, kind)[pin]
+        n = len(self.constraint_index)
         return value if isinstance(value, tuple) else ((value,) * n,) * n
 
 
 @dataclass(frozen=True)
 class Power:
+    """Energy is what the supply delivers, without what charges the load on the outputs and without leakage."""
     leakage: float  # uW
-    cycle_energy: float  # pJ in every clock cycle, all of it at the rising edge
-    input_energy: float  # pJ for each change of another input
+    cycle_energy: float | dict[str, float]  # pJ in every clock cycle, all of it at the rising edge; or one per CYCLES
+    input_energy: float | dict[str, float]  # pJ for each change of another input; or one for each of data_inputs
     clk_cap: float  # pF
-    input_cap: float  # pF
+    input_cap: float | dict[str, float]  # pF, the same way
+
+    def of(self, kind: str, pin: str) -> float:
+        value = getattr(self, kind)
+        return value[pin] if isinstance(value, dict) else value
 
 
 @dataclass(frozen=True)
@@ -84,6 +101,11 @@ class Macro:
     mask: int | None = None  # how many bits share a bit of w_mask_in, or None without one
 
     @property
+    def corner(self) -> str:
+        """As the standard cell libraries write it: TT_0P7V_25C."""
+        return f"{self.process}_{self.voltage:g}V_{self.temperature:g}C".replace(".", "P")
+
+    @property
     def address_bits(self) -> int:
         return max(1, math.ceil(math.log2(self.words)))
 
@@ -100,6 +122,17 @@ class Macro:
         """All inputs but clk."""
         return [n for n in self.signals if n in (*INPUTS, "w_mask_in")]
 
+    def own_bits(self, name: str) -> int:
+        """How many of the lowest bits of an input have their own times and energy, see Timing.setup."""
+        found = [re.fullmatch(rf"{name}\[(\d+):0\]", key) for key in self.timing.setup]
+        return next((int(match[1]) + 1 for match in found if match), 0)
+
+    @property
+    def timed(self) -> list[str]:
+        """What `setup`, `hold` and `input_energy` are given for."""
+        own = {n: self.own_bits(n) for n in self.data_inputs}
+        return [key for n, count in own.items() for key in ([f"{n}[{count - 1}:0]"] if count else []) + [n]]
+
     def pin_names(self) -> list[str]:
         names = []
         for signal, (bits, _) in self.signals.items():
@@ -115,9 +148,10 @@ class Macro:
         return lines + ([self.note] if self.note else [])
 
 
-def name(words: int, bits: int, mask: int | None = None) -> str:
-    """How a macro is called."""
-    return f"asram_{words}x{bits}{f'_m{mask}' if mask else ''}"
+def name(words: int, bits: int, mask: int | None = None, lvt: bool = True) -> str:
+    """How a macro is called. Those with other circuits have other names, so that a design can have both and each keeps
+    its own timing in characterized/."""
+    return f"asram_{words}x{bits}{f'_m{mask}' if mask else ''}{'' if lvt else '_rvt'}"
 
 
 def check(macro: Macro) -> None:
@@ -190,7 +224,7 @@ def _pin_errors(m: Macro) -> list[str]:
 def _number_errors(m: Macro) -> list[str]:
     bad = []
     t, p = m.timing, m.power
-    for name, index in (("slews", t.slews), ("loads", t.loads)):
+    for name, index in (("slews", t.slews), ("loads", t.loads), ("constraint_slews", t.constraint_index)):
         if len(index) < 2 or index[0] <= 0 or any(b <= a for a, b in zip(index, index[1:])):
             bad.append(f"{name} must be at least two rising positive numbers")
 
@@ -207,27 +241,42 @@ def _number_errors(m: Macro) -> list[str]:
         bad.append("clk_to_out falls with a rising load")
     table("out_slew", (t.out_slew,), 1, len(t.loads))
     for kind in ("setup", "hold"):
-        if set(getattr(t, kind)) != set(INPUTS):
-            bad.append(f"{kind} must be given for {', '.join(INPUTS)}")
+        if set(getattr(t, kind)) != set(m.timed):
+            bad.append(f"{kind} must be given for {', '.join(m.timed)}")
         else:
-            for pin in INPUTS:
-                table(f"{kind} of {pin}", t.constraint(kind, pin), len(t.slews), len(t.slews), negative=True)
-    values = {"min_period": t.min_period, "leakage": p.leakage, "cycle_energy": p.cycle_energy,
-              "input_energy": p.input_energy, "clk_cap": p.clk_cap, "input_cap": p.input_cap, "voltage": m.voltage}
+            for pin in m.timed:
+                n = len(t.constraint_index)
+                table(f"{kind} of {pin}", t.constraint(kind, pin), n, n, negative=True)
+    values = {"min_period": t.min_period, "leakage": p.leakage, "clk_cap": p.clk_cap, "voltage": m.voltage}
+    values |= {k: v for k, v in (("min_high", t.min_high), ("min_low", t.min_low)) if v is not None}
+    bad += [f"{name} has no bits besides the lowest {m.own_bits(name)}" for name in m.data_inputs
+            if m.own_bits(name) >= (m.signals[name][0] or 1)]
+    for name, keys in (("cycle_energy", CYCLES), ("input_energy", m.timed), ("input_cap", m.data_inputs)):
+        value = getattr(p, name)
+        if not isinstance(value, dict):
+            values[name] = value
+        elif set(value) != set(keys):
+            bad.append(f"{name} must be given for {', '.join(keys)}")
+        else:
+            values |= {f"{name} of {k}": v for k, v in value.items()}
     bad += [f"{k} is {v}" for k, v in values.items() if not (math.isfinite(v) and v > 0)]
     return bad
 
 
-def write(macro: Macro, layout: kdb.Layout, cell: kdb.Cell, directory: Path) -> list[Path]:
-    """All views in one directory. Files of a macro with made-up numbers say so in their names."""
+def write(macro: Macro | Sequence[Macro], layout: kdb.Layout, cell: kdb.Cell, directory: Path) -> list[Path]:
+    """All views in one directory. A sequence has the same macro at several corners, and gives one Liberty file
+    for each, named *_<corner>_sim.lib. If numbers are made up, the names of all files start with MADE_UP_."""
     from . import lef, liberty, verilog
 
-    texts = {".lef": lef.text(macro, layout, cell), ".lib": liberty.text(macro),
-             ".v": verilog.model(macro), "_blackbox.sv": verilog.blackbox(macro)}
+    corners = [macro] if isinstance(macro, Macro) else list(macro)
+    first = corners[0]
+    texts = {".lef": lef.text(first, layout, cell)}
+    texts |= {".lib" if m.made_up else f"_{m.corner}_sim.lib": liberty.text(m) for m in corners}
+    texts |= {".v": verilog.model(first), "_blackbox.sv": verilog.blackbox(first)}
     directory.mkdir(parents=True, exist_ok=True)
-    prefix = "MADE_UP_" if macro.made_up else ""
+    prefix = "MADE_UP_" if first.made_up else ""
     out = []
     for suffix, text in texts.items():
-        out.append(directory / f"{prefix}{macro.name}{suffix}")
+        out.append(directory / f"{prefix}{first.name}{suffix}")
         out[-1].write_text(text)
     return out

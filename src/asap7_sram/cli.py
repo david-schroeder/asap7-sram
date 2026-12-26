@@ -3,7 +3,7 @@ import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from . import array, config, geom, macro, macro_layout, pex, render, tech, views
+from . import array, characterized, config, geom, macro, macro_layout, pex, render, tech, views
 from .cells import BITCELLS, BLOCKS, load_block, periphery
 from .cells.bitcell import reference_devices
 from .circuits import MUX
@@ -89,9 +89,7 @@ def cmd_datapath(args) -> int:
     return _check(gds, ly, top, *macro.reference(cell, args.rows, args.cols, args.masked))
 
 
-def cmd_macro(args) -> int:
-    cell = BITCELLS[args.cell]
-    ly = geom.new_layout()
+def _build_macro(layout, args) -> macro_layout.MacroLayout | assembly.Assembly:
     if args.rows or args.cols:
         words, bits, split = (args.rows or 16) * MUX, (args.cols or 32) // MUX, (1, 1)
     else:
@@ -101,18 +99,37 @@ def cmd_macro(args) -> int:
         except ValueError as error:
             sys.exit(f"asram: {error}")
     number, count = split
-    folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
-    built = assembly.build(ly, cell, words, bits, folder=folder, lvt=not args.rvt, count=count, number=number,
-                           mask=args.mask)
+    # a folder for each macro, so that several can be built at once
+    folder = config.BUILD / "openroad" / views.name(words, bits, args.mask, not args.rvt)
+    return assembly.build(layout, BITCELLS[args.cell], words, bits, folder=folder, lvt=not args.rvt, count=count,
+                          number=number, mask=args.mask)
+
+
+def cmd_macro(args) -> int:
+    ly = geom.new_layout()
+    built = _build_macro(ly, args)
     gds = geom.write_gds(ly, built.cell, config.BUILD / f"{built.cell.name}.gds")
     print(f"{built.cell.name}: {built.width / 1000:.3f} x {built.height / 1000:.3f} um, "
           f"standard cells fill {built.fill:.0%} of their rows")
     print("  " + assembly.summary(built))
     wires = macro_layout.write_wires(built, config.BUILD / f"{built.cell.name}_wires.json")
-    described = macro_layout.description(built)
+    try:
+        described = characterized.views_of(built, ly)
+        about = "timing and power are simulated, see characterized/"
+    except characterized.Stale as stale:
+        described = [macro_layout.description(built)]
+        about = f"the views are not for use: {described[0].made_up} is made up, because {stale}"
     print("\n".join(f"  wrote {p}" for p in [gds, wires, *views.write(described, ly, built.cell, config.BUILD)]))
-    print(f"  the views are not for use: {described.made_up} is made up")
-    return _check(gds, ly, built.cell, *assembly.reference(built, cell))
+    print(f"  {about}")
+    return _check(gds, ly, built.cell, *assembly.reference(built, BITCELLS[args.cell]))
+
+
+def cmd_characterize(args) -> int:
+    ly = geom.new_layout()
+    built = _build_macro(ly, args)
+    path = characterized.run(built, ly, lambda text: print(f"  {text}", flush=True))
+    print(f"wrote {path}. `asram macro` uses it from now on")
+    return 0
 
 
 def cmd_margins(args) -> int:
@@ -201,7 +218,7 @@ def cmd_render(args) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="asram", description=__doc__)
     sub = ap.add_subparsers(required=True)
     for name, fn, text in (("bitcell", cmd_bitcell, "build a bitcell and a tile, then run DRC and LVS"),
@@ -209,6 +226,7 @@ def main(argv=None) -> int:
                            ("block", cmd_block, "build a block next to the array, then run DRC and LVS"),
                            ("datapath", cmd_datapath, "build an array with all its circuits, then run DRC and LVS"),
                            ("macro", cmd_macro, "build a macro with control logic and pins, then run DRC and LVS"),
+                           ("characterize", cmd_characterize, "simulate timing and power of a macro (hours)"),
                            ("margins", cmd_margins, "simulate read and write margins"),
                            ("path", cmd_path, "simulate a read and a write through all circuits"),
                            ("extract", cmd_extract, "extract wire and contact resistance and capacitance"),
@@ -236,7 +254,7 @@ def main(argv=None) -> int:
             p.add_argument("--cols", type=int, default=32)
         if fn is cmd_datapath:
             p.add_argument("--masked", action="store_true", help="with a write mask, one bit of it per bit of data")
-        if fn is cmd_macro:
+        if fn in (cmd_macro, cmd_characterize):
             p.add_argument("--words", type=int, default=64)
             p.add_argument("--bits", type=int, default=8)
             p.add_argument("--rows", type=int, help="with this or --cols, one array of that size")
@@ -249,7 +267,11 @@ def main(argv=None) -> int:
             p.add_argument("--split", type=float, default=100, help="mV on the sense lines when SAE rises")
         if fn in (cmd_margins, cmd_path):
             p.add_argument("--vdd", type=float, default=0.7)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
     return args.fn(args)
 
 

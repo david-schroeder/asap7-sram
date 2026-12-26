@@ -236,7 +236,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, tim
     each = sum(part for part, _ in pattern)
     rows, cols = words // MUX // number, MUX * each
     timing = timing or default_timing(rows, cols)
-    name = macro_name(words, bits, mask)
+    name = macro_name(words, bits, mask, lvt)
     if number > 1:
         kinds = {f"bank{k}": (Seat.EDGE, Bank(k, number)) for k in range(number)}
     elif count == 1:

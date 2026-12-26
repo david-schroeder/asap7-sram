@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from conftest import needs_klayout, needs_pdk, without
 
-from asap7_sram import cli, geom, macro_layout, tech, views
+from asap7_sram import characterized, cli, geom, macro_layout, tech, views
 from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import assembly, openroad
 from asap7_sram.macro_layout.floorplan import Seat
@@ -65,6 +65,15 @@ def test_macro_matches(macro):
     ly, built, ref = macro
     res = lvs.check(ly, built.cell, *ref)
     assert res.match, res.log[:20]
+
+
+def test_other_circuits_have_another_name(four):
+    """So the results of one are never those of the other, and a design can have both."""
+    ly, built, _ = build(64, 3, count=4, lvt=False)
+    assert built.cell.name == four[1].cell.name + "_rvt"
+    assert characterized.file(built) != characterized.file(four[1])
+    layouts = [characterized.fingerprint(b, layout)["layout"] for b, layout in ((built, ly), (four[1], four[0]))]
+    assert layouts[0] != layouts[1]
 
 
 def test_views_accept_the_layout(macro, tmp_path):

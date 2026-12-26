@@ -40,3 +40,28 @@ def test_model_file_is_left_alone_when_it_is_right():
     before = models.cards("TT").stat()
     after = models.cards("TT").stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+@needs_sim
+def test_kept_runs_do_not_take_place_again(tmp_path, monkeypatch):
+    really, started = ngspice._run, []
+    monkeypatch.setattr(ngspice, "FOLDER", tmp_path)
+    monkeypatch.setattr(ngspice, "_run", lambda *args: started.append(args) or really(*args))
+
+    def run(ohm: int = 1, corner: str = "TT", temperature: float = 25, keep: bool = True) -> list[list[float]]:
+        circuit = f"v1 a 0 0.7\nr1 a b {ohm}k\nnm b b 0 0 0 nmos_rvt l=20n nfin=1"
+        return ngspice.run(circuit, {"x": ("dc v1 0.1 0.7 0.1", ["v(b)"])}, corner, temperature=temperature,
+                           keep=keep)["x"]
+
+    first = run()
+    assert run() == first == run(keep=False) and len(started) == 2
+    others = [run(2), run(corner="SS"), run(temperature=100)]
+    assert first not in others and len(started) == 5
+    size = max(p.stat().st_size for p in tmp_path.iterdir())
+    assert len(list(tmp_path.iterdir())) == 4
+
+    monkeypatch.setattr(ngspice, "MOST", 2.5 * size)
+    run()  # used again, so it is not the oldest one any more
+    run(3)
+    assert len(list(tmp_path.iterdir())) == 2
+    assert run() == first and len(started) == 6

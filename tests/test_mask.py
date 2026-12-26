@@ -14,8 +14,8 @@ from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import assembly, logic, openroad
 from asap7_sram.macro_layout.floorplan import Seat
 from asap7_sram.pex.wires import LENGTHS
-from asap7_sram.sim import access, models
-from asap7_sram.sim.access import Op
+from asap7_sram.sim import access, cycles, models
+from asap7_sram.sim.cycles import Op
 from asap7_sram.verify import drc, lvs
 
 pytestmark = needs_pdk
@@ -246,7 +246,7 @@ FAR, NEAR = 3, 63
 CYCLE = {"TT": 400, "SS": 500, "FF": 340}
 
 
-def masked(corner: str, mask: int) -> access.Result:
+def masked(corner: str, mask: int) -> cycles.Result:
     """Bits 0 and 7 are modelled. Both change in turn while the other one is masked, then neither does. With 2 bits per
     mask bit its register is far away, as if it had no room beside the bits: 16.3 um in a bank of 64 x 64."""
     wires = LENGTHS | {"WM": 20.0} if mask == 2 else LENGTHS

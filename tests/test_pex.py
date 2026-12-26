@@ -12,6 +12,7 @@ from conftest import needs_pdk, needs_sim, without
 from asap7_sram import array, config, control, geom, macro, pex
 from asap7_sram.cells import BITCELLS, load_block
 from asap7_sram.pex import process, spice, tables
+from asap7_sram.pex.extract import GROUND
 from asap7_sram.pex.process import EPS0, EPS_METAL, LEVELS, Z, per_um
 from asap7_sram.pex.values import measure, values
 from asap7_sram.pex.wires import LENGTHS, LENGTHS_64, LENGTHS_128
@@ -170,6 +171,24 @@ def test_repeated_line(tile):
     ohm = sum(float(x.split()[3]) for x in text.splitlines() if x[0] == "R")
     fF = sum(float(x.split()[3][:-1]) for x in text.splitlines() if x[0] == "C")
     assert ohm == pytest.approx(64 * 25, rel=1e-3) and fF == pytest.approx(64 * line.fF, rel=1e-3)
+
+
+def test_a_hidden_net_counts_as_substrate(tile):
+    """Nets inside some of the cells. All others keep their capacitance, and see the substrate in place of these."""
+    ly, top, full = tile
+    hidden = set()
+
+    def choose(devices):
+        hidden.update(n for _, *nets in devices if "WL1" in nets for n in nets if n.startswith("x"))
+        return hidden
+
+    e = pex.extract(ly, top, hide=choose)
+    assert len(hidden) >= 4 and set(e.nets()) == set(full.nets()) - hidden
+    for net in e.nets():
+        want = full.couplings(net)
+        substrate = sum(want.pop(n, 0.0) for n in (GROUND, *hidden))
+        got = e.couplings(net)
+        assert got.pop(GROUND, 0.0) == pytest.approx(substrate, abs=1e-9) and got == pytest.approx(want), net
 
 
 # --- damage ---------------------------------------------------------------------------

@@ -5,7 +5,9 @@ predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no S
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
 is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 211 ps from clock to output
-at TT and 0.7 V. The timing and power in its views are still made up and marked so. Do not use it in a design.
+at TT and 0.7 V. The timing and power in its views come from simulations of the extracted layout, and so do those of
+256 × 23. Other sizes need `asram characterize` first, until then their views are marked as made up. Nothing has been
+measured on silicon, and the PDK is a predictive one that nobody can manufacture.
 
 | | |
 |---|---|
@@ -51,6 +53,7 @@ asram datapath --rows 16 --cols 32   # an array with all its circuits, up to 128
 asram macro --words 256 --bits 23   # a finished macro with its views, 64 × 8 by default, run DRC and LVS (needs
                                     # OpenROAD); --rvt for less leakage and a longer delay, --words 1024 for banks,
                                     # --mask 9 for a write mask with one bit for every 9 bits of data
+asram characterize --words 256 --bits 23   # simulate a macro's timing and power, some hours for this one, needs 2 GB
 asram margins    # read, hold and write margins at each corner
 asram path --rows 16 --cols 32   # simulate a read and a write through all circuits
 asram extract datapath   # wire and contact resistance and capacitance of a layout
@@ -61,6 +64,86 @@ pytest
 Results go to `build/`. Tool paths can be set with `KLAYOUT`, `NGSPICE` and `OPENVAF`. Set `ORFS` to an
 OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 
+## Timing and power
+
+`asram macro` takes them from `src/asap7_sram/characterized/`, which has a file for each macro. That file belongs to one
+layout, one set of models and one version of the simulation code. If any of them changes, or if there is no file,
+`asram macro` says so and writes views with made-up numbers, whose names start with `MADE_UP_`, until `asram characterize`
+has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them,
+and finished steps in `build/characterize/`. The steps are in `steps.py`, and each can run in a process of its own.
+
+The 64 × 8 macro:
+
+| | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
+|---|---|---|---|---|
+| clk to rd_out | 319 ps | 220 ps | 166 ps | 218 ps |
+| Shortest cycle | 459 ps | 307 ps | 222 ps | 157 ps |
+| clk high / low, at least | 80 / 207 ps | 55 / 138 ps | 42 / 100 ps | not given |
+| Setup / hold of ce_in | 65 / 9 ps | 47 / 10 ps | 38 / 11 ps | 50 / 50 ps |
+| Setup / hold of we_in | 32 / 35 ps | 22 / 27 ps | 18 / 23 ps | 50 / 50 ps |
+| Setup / hold of addr_in[1:0], the column | 64 / 52 ps | 46 / 39 ps | 36 / 33 ps | 50 / 50 ps |
+| Setup / hold of the rest of addr_in, the row | 81 / 49 ps | 54 / 39 ps | 39 / 32 ps | 50 / 50 ps |
+| Setup / hold of wd_in | 33 / 40 ps | 23 / 31 ps | 19 / 26 ps | 50 / 50 ps |
+| Energy of a read / write / idle cycle | 121 / 138 / 14 fJ | 155 / 177 / 18 fJ | 201 / 229 / 22 fJ | 2690 fJ, always |
+| Leakage | 0.79 µW | 0.07 µW | 0.06 µW | 129 µW |
+| Capacitance of clk / other inputs, at most | 7.7 / 1.4 fF | 8.1 / 1.4 fF | 8.7 / 1.5 fF | 25 / 5 fF |
+
+The 256 × 23 macro, two arrays of 64 rows:
+
+| | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C |
+|---|---|---|---|
+| clk to rd_out | 421 ps | 290 ps | 219 ps |
+| Shortest cycle | 570 ps | 384 ps | 282 ps |
+| clk high / low, at least | 105 / 257 ps | 73 / 173 ps | 55 / 127 ps |
+| Setup / hold of ce_in | 65 / 10 ps | 48 / 12 ps | 37 / 12 ps |
+| Setup / hold of we_in | 31 / 36 ps | 22 / 28 ps | 19 / 23 ps |
+| Setup / hold of addr_in[1:0], the column | 48 / 48 ps | 35 / 38 ps | 29 / 33 ps |
+| Setup / hold of the rest of addr_in, the row | 109 / 49 ps | 74 / 39 ps | 53 / 34 ps |
+| Setup / hold of wd_in | 27 / 59 ps | 18 / 51 ps | 14 / 46 ps |
+| Energy of a read / write / idle cycle | 387 / 441 / 40 fJ | 499 / 569 / 52 fJ | 645 / 736 / 66 fJ |
+| Leakage | 2.88 µW | 0.30 µW | 0.32 µW |
+| Capacitance of clk / other inputs, at most | 22.5 / 2.9 fF | 23.5 / 2.9 fF | 25.1 / 3.0 fF |
+
+Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs. A write mask, `w_mask_in`, has
+its own setup and hold times, energy and capacitance. The times contain the margins
+at the top of `characterized/__init__.py`: 5 % on delays and cycles, and 12 ps on setup and hold times. The 5 % are a
+judgement, meant to cover the error of the extraction and of the simulation. Wires are nominal, as in the libraries of
+the standard cells. With the slowest wires that the PDK can be read to have, an access takes 13 % (SS) to 16 % (FF)
+longer, and the views do not cover that. They do not cover the drop on the supply wires either, nor mismatch besides the
+offset of the sense amplifiers. The 12 ps do cover the slowest wires, but for the hold time of wd_in in large macros:
+that got 14.5 ps longer in 256 × 57 at SS, with the control logic before this one.
+
+In the shortest cycle, clk has to be low for 45 % of the time. A clock with a duty cycle of 50 % does that. If clk is
+still high at the end of an access, the wordline closes later, in 64 × 8 up to 53 ps at TT, and the next access has to
+wait: with clk low for only 105 ps the shortest cycle there is 337 ps instead of 292 ps, both without margin.
+
+The address is decoded before the clock edge, so at these slews it needs more setup time than the other inputs. The
+views have separate times for the bits that select the column, `addr_in[1:0]`, and for those that select the row. The
+row needs more, and the difference grows with the array: at TT it is 9 ps for 64 × 8 and 38 ps for 256 × 23.
+
+## In OpenROAD-flow-scripts
+
+`asram macro` writes LEF, GDS, Verilog and one Liberty file for each corner of the ASAP7 platform. Pins and behaviour
+are those of a FakeRAM macro. `examples/orfs` is a design with four macros:
+
+```
+make -C $ORFS/flow DESIGN_CONFIG=$PWD/examples/orfs/config.mk WORK_HOME=$PWD/build/orfs
+```
+
+`CORNER=TC` or `WC` picks another corner than the platform's default BC, which is FF, and `CLOCK_PERIOD_PS` another
+period. The flow needs no change. At these periods it ends without timing violations and without errors from the
+router, and the power grid reaches every supply strap of the macros. These results are from that slower macro, too, and
+from views that still had a margin of 17 % on delays and cycles:
+
+| Corner | Clock | Power | Power with FakeRAM | Setup slack | Setup slack with FakeRAM |
+|---|---|---|---|---|---|
+| WC | 800 ps | 0.37 mW | 14.2 mW | 232 ps | 399 ps |
+| TC | 550 ps | 0.66 mW | 20.5 mW | 167 ps | 255 ps |
+| BC | 400 ps | 1.19 mW | 28.2 mW | 116 ps | 127 ps |
+
+The macros take 54 µm² each, against 23 µm² for a FakeRAM macro of 64 × 8. They need a core utilization of about 28 %
+in this design, because the flow found no place for them at 45 %.
+
 ## Roadmap
 
 1. ~~Scaffold and 1-1-1 bitcell~~
@@ -68,8 +151,7 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
 3. ~~Array with dummy, edge and well-tap cells~~
 4. ~~Circuits on the bitcell pitch: wordline driver and decoder, precharge, column muxes, sense amp, write driver~~
 5. ~~First macro: 64 × 8, 4:1 column mux~~
-6. LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts (the generators exist, real timing
-   and power numbers are missing)
+6. ~~LEF, Liberty and Verilog views to replace FakeRAM in OpenROAD-flow-scripts~~
 7. Larger and faster macros: ~~words split over several arrays~~, ~~banks for more words~~, ~~control logic for 128 rows
    and for write masks~~, ~~a timing chosen by size~~, other column muxes
 8. Several ports: ~~1R1W, 2R1W and 2R2W cells and arrays~~, then local sensing, control logic and views for them
@@ -89,7 +171,8 @@ OpenROAD-flow-scripts checkout for `asram extract` and to test the views.
   standard cell netlists. The PDK leaves room for interpretation, so every value has a low, nominal and high
   setting in `pex/process.py`. The simulations use the nominal values, and for the control logic's wires their
   lengths in the layout (`pex/wires.py`) with the values of an average wire.
-- The sense amplifier's 30 mV offset in the simulations is an assumption.
+- The sense amplifier's 30 mV offset in the simulations is an assumption. The views have no margin for other mismatch,
+  nor for the drop on the supply wires, which are ideal in all simulations.
 
 ## Licence
 
