@@ -148,9 +148,10 @@ class Macro:
         return lines + ([self.note] if self.note else [])
 
 
-def name(words: int, bits: int, mask: int | None = None) -> str:
-    """How a macro is called."""
-    return f"asram_{words}x{bits}{f'_m{mask}' if mask else ''}"
+def name(words: int, bits: int, mask: int | None = None, lvt: bool = True) -> str:
+    """How a macro is called. Those with other circuits have other names, so that a design can have both and each keeps
+    its own timing in characterized/."""
+    return f"asram_{words}x{bits}{f'_m{mask}' if mask else ''}{'' if lvt else '_rvt'}"
 
 
 def check(macro: Macro) -> None:

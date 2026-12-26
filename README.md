@@ -5,9 +5,9 @@ predictive 7 nm PDK, which ships SRAM transistors and SRAM design rules but no S
 
 **Status:** a first complete macro exists, 64 words × 8 bits, with control logic, output latches and pins. Its layout
 is clean and matches its netlist. Simulated with the lengths of its real wires, it takes 211 ps from clock to output
-at TT and 0.7 V. The timing and power in its views come from simulations of the extracted layout. **At the moment
-these results are missing**, because the layout has changed since they were made, so its views are marked as made up.
-Nothing has been measured on silicon, and the PDK is a predictive one that nobody can manufacture.
+at TT and 0.7 V. The timing and power in its views come from simulations of the extracted layout. Other sizes need
+`asram characterize` first, until then their views are marked as made up. Nothing has been measured on silicon, and the
+PDK is a predictive one that nobody can manufacture.
 
 | | |
 |---|---|
@@ -68,29 +68,37 @@ layout, one set of models and one version of the simulation code. If any of them
 `asram macro` says so and writes views with made-up numbers, whose names start with `MADE_UP_`, until `asram characterize`
 has run for this macro. That can be interrupted: finished simulations are kept in `build/ngspice/`, up to 2 GB of them.
 
-The numbers in this table are those of the 64 × 8 macro before its control logic was made faster:
+The 64 × 8 macro:
 
 | | SS, 0.63 V, 100 °C | TT, 0.7 V, 25 °C | FF, 0.77 V, 0 °C | FakeRAM, any size |
 |---|---|---|---|---|
-| clk to rd_out | 459 ps | 310 ps | 229 ps | 218 ps |
-| Shortest cycle | 653 ps | 437 ps | 323 ps | 157 ps |
-| clk high or low, at least | 115 ps | 78 ps | 57 ps | not given |
-| Setup / hold of ce_in | 67 / 8 ps | 47 / 11 ps | 37 / 12 ps | 50 / 50 ps |
-| Setup / hold of we_in | 32 / 35 ps | 22 / 27 ps | 18 / 22 ps | 50 / 50 ps |
-| Setup / hold of addr_in | 13 / 56 ps | 7 / 45 ps | 7 / 37 ps | 50 / 50 ps |
-| Setup / hold of wd_in | 33 / 39 ps | 24 / 31 ps | 19 / 26 ps | 50 / 50 ps |
-| Energy of a read / write / idle cycle | 116 / 128 / 14 fJ | 149 / 165 / 18 fJ | 193 / 213 / 23 fJ | 2690 fJ, always |
-| Leakage | 0.41 µW | 0.07 µW | 0.09 µW | 129 µW |
-| Capacitance of clk / other inputs, at most | 7.5 / 1.2 fF | 7.8 / 1.2 fF | 8.4 / 1.2 fF | 25 / 5 fF |
+| clk to rd_out | 319 ps | 220 ps | 166 ps | 218 ps |
+| Shortest cycle | 459 ps | 307 ps | 222 ps | 157 ps |
+| clk high / low, at least | 80 / 207 ps | 55 / 138 ps | 42 / 100 ps | not given |
+| Setup / hold of ce_in | 65 / 9 ps | 47 / 10 ps | 38 / 11 ps | 50 / 50 ps |
+| Setup / hold of we_in | 32 / 35 ps | 22 / 27 ps | 18 / 23 ps | 50 / 50 ps |
+| Setup / hold of addr_in[1:0], the column | 64 / 52 ps | 46 / 39 ps | 36 / 33 ps | 50 / 50 ps |
+| Setup / hold of the rest of addr_in, the row | 81 / 49 ps | 54 / 39 ps | 39 / 32 ps | 50 / 50 ps |
+| Setup / hold of wd_in | 33 / 40 ps | 23 / 31 ps | 19 / 26 ps | 50 / 50 ps |
+| Energy of a read / write / idle cycle | 121 / 138 / 14 fJ | 155 / 177 / 18 fJ | 201 / 229 / 22 fJ | 2690 fJ, always |
+| Leakage | 0.79 µW | 0.07 µW | 0.06 µW | 129 µW |
+| Capacitance of clk / other inputs, at most | 7.7 / 1.4 fF | 8.1 / 1.4 fF | 8.7 / 1.5 fF | 25 / 5 fF |
 
 Outputs drive 5.76 fF and all slews are 20 ps. Energy is without the load on the outputs. A write mask, `w_mask_in`, has
 its own setup and hold times, energy and capacitance. The times contain the margins
 at the top of `characterized/__init__.py`: 5 % on delays and cycles, and 12 ps on setup and hold times. The 5 % are a
 judgement, meant to cover the error of the extraction and of the simulation. Wires are nominal, as in the libraries of
-the standard cells. With the slowest wires that the PDK can be read to have, an access takes 14 % (SS) to 16 % (FF)
+the standard cells. With the slowest wires that the PDK can be read to have, an access takes 13 % (SS) to 15 % (FF)
 longer, and the views do not cover that. They do not cover the drop on the supply wires either, nor mismatch besides the
 offset of the sense amplifiers. The 12 ps do cover the slowest wires, but for the hold time of wd_in in large macros:
-that gets 14.5 ps longer in 256 × 57 at SS.
+that got 14.5 ps longer in 256 × 57 at SS, with the control logic before this one.
+
+In the shortest cycle, clk has to be low for 45 % of the time. A clock with a duty cycle of 50 % does that. If clk is
+still high at the end of an access, the wordline closes up to 53 ps later at TT, and the next access has to wait: with
+clk low for only 105 ps the shortest cycle there is 337 ps instead of 292 ps, both without margin.
+
+The address is decoded before the clock edge, so at these slews it needs more setup time than the other inputs. The
+views have separate times for the bits that select the column, `addr_in[1:0]`, and for those that select the row.
 
 ## In OpenROAD-flow-scripts
 

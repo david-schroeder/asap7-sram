@@ -23,9 +23,10 @@ simply add up: a sum is wrong by up to 12 ps. With several arrays, the one that 
 last is the worst one, depending on whether clk or the input is faster on the way there. One pair of slews tells which.
 
 The shortest cycle is searched for with whole accesses: a run has to read and write everything right, with the delay
-and the split on the sense lines that long cycles give, see `_as_good`. How long clk is high moves the end of an access
-a little, so every cycle has to work with clk high for a short time only and with clk low for a short time only. That
-time is PULSE of the access time, and the limit for both. Shorter ones are not tried; 50 ps are too short at SS.
+and the split on the sense lines that long cycles give, see `_as_good`. An access ends up to 50 ps later at TT if clk is
+still high then, so every cycle has to work with clk high for a short time only and with clk low for a short time only.
+The first is HIGH of the access time and the second LOW of the shortest cycle, and both are limits in the views. With
+the same low time every longer cycle works, too. Shorter times are not tried.
 
 Energy is what the supply delivers in a cycle, without leakage, and without the energy that charges the load on the
 outputs, which power analysis counts for the net. Each change of an input is measured on its own, in cycles without an
@@ -73,9 +74,11 @@ EDGES = {"rise": True, "fall": False}
 SLEW, LOAD = 20.0, 5.76  # where only the other one varies, and for everything that is not a table
 SPARE = 10.0  # ps more than the setup time that was found, while the hold time is searched. The views promise more
 SWING = 5.0  # ps per fF of load that an output takes longer to get to its new level, at most. At SS it is 4 to 90 %
-PULSE = 0.25  # part of the time from clock to output that clk is high or low at least
+HIGH = 0.25  # part of the time from clock to output that clk is high at least
+LOW = 0.45  # part of the shortest cycle that clk is low at least. With less, an access ends later, because it waits for
+# clk to fall, and the next address has less time to get through the latches to the read mux
 LONG = 1500.0  # ps, a cycle that is long enough at any corner, also for four banks of 128 rows
-PERIOD = 1.45, 1.40  # the shortest cycle over the time from clock to output is mostly between. The search starts there
+PERIOD = 1.45, 1.35  # the shortest cycle over the time from clock to output is mostly between. The search starts there
 _KINDS = ("read", "write", "read", "read", "write", "write", "read", "write", "write", "read", "read", "read", "write",
           "write")  # of cycles for the energy; every order of two is there three times or more
 
@@ -125,7 +128,7 @@ def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, sta
     first, wires = (start(name, _delay, x, c, SLEW, LOAD, LONG, urgent=True)
                     for name, x in (("first access", m), ("slow wires", slow)))
     delay, longer = (_slowest(f.result()) for f in (first, wires))
-    pulse, inputs = PULSE * delay, tuple(m.inputs())
+    pulse, inputs = HIGH * delay, tuple(m.inputs())
     with ThreadPoolExecutor() as pool:
         table = pool.submit(_table, m, c, first.result(), start)
         both = extracted.few(blocks[worst.block].far, tuple(sorted({*worst.bits, worst.split})))
@@ -139,7 +142,7 @@ def measure(blocks: list[Block], high: list[Block], worst: Worst, c: Corner, sta
             limits["addr_in"] = _larger(limits["addr_in"], limits.pop(constraints.PICKED))
         return {"clk_to_out": clk_to_out, "out_slew": out_slew,
                 **{kind: {n: limits[n][kind] for n in inputs} for kind in ("setup", "hold")},
-                "min_period": shortest, "min_high": pulse, "min_low": pulse, **energy.result(),
+                "min_period": shortest, "min_high": pulse, "min_low": LOW * shortest, **energy.result(),
                 "checks": {  # what the tables say, and a direct simulation or one with slow wires. Or ps that are left
                     "slowest slew and largest load": [clk_to_out[-1][-1], checked], "slow wires": [delay, longer],
                     "order of the control lines": order,
@@ -244,25 +247,28 @@ def _as_good(r: dict, relaxed: dict) -> bool:
 
 
 def _period(m: Model, c: Corner, delay: float, pulse: float, start: Start) -> tuple[float, dict[str, float]]:
-    """The shortest cycle in ps, up to 4 ps too long, if clk is high or low for `pulse` ps or more. And the margins of
-    cycles.Result in a long one."""
-    def run(cycle: float) -> list[Future]:
-        return [start(f"cycle {cycle:.1f} ps, clk {level} for {pulse:.1f} ps", _access, m, c, cycle, high, urgent=True)
-                for level, high in (("high", pulse / cycle), ("low", 1 - pulse / cycle))]
+    """The shortest cycle in ps, up to 4 ps too long, both if clk is high for `pulse` ps and if it is low for the part
+    LOW of the cycle. And the smallest margins of cycles.Result in that cycle."""
+    def run(cycle: float, *parts: float) -> list[Future]:
+        return [start(f"cycle {cycle:.1f} ps, clk high for {part * cycle:.1f} ps", _access, m, c, cycle, part,
+                      urgent=True) for part in parts]
 
     good, bad = 2 * delay, delay
-    reference = [f.result() for f in run(good)]
-    if not all(r["right"] for r in reference):
-        raise RuntimeError(f"wrong data at {c} if clk is high or low for {pulse:.0f} ps")
-    tried = [x * delay for x in PERIOD]
+    reference = run(good, pulse / good)[0].result()  # writes have the least time if clk is high for a short time
+    if not reference["right"]:
+        raise RuntimeError(f"wrong data at {c} if clk is high for {pulse:.0f} ps")
+    tried, best = [x * delay for x in PERIOD], [reference]
     while good - bad > 4:
-        runs = [run(x) for x in tried]
-        works = [*(all(_as_good(f.result(), r) for f, r in zip(pair, reference)) for pair in runs), False]
-        fails = works.index(False)
+        runs = [run(x, pulse / x, 1 - LOW) for x in tried]
+        results = [[f.result() for f in pair] for pair in runs]
+        fails = [*(all(_as_good(r, reference) for r in pair) for pair in results), False].index(False)
+        best = [best, *results][fails]
         xs = [good, *tried, bad]
         good, bad = xs[fails], xs[fails + 1]
         tried = [good - (good - bad) * k / 3 for k in (1, 2)]
-    return good, {rule: min(r["order"][rule] for r in reference) for rule in reference[0]["order"]}
+    if good == 2 * delay:
+        raise RuntimeError(f"no cycle shorter than {good:.0f} ps works at {c}, where the search starts")
+    return good, {rule: min(r["order"][rule] for r in best) for rule in reference["order"]}
 
 
 # --- setup and hold ---------------------------------------------------------------------------------------------

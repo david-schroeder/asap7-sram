@@ -152,7 +152,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], rows: int, cols: int, timi
     else:
         raise ValueError(f"the control logic does not fit into {MOST_ROWS} rows")
 
-    c = Canvas(layout, name or views.name(rows * MUX, bits, mask))
+    c = Canvas(layout, name or views.name(rows * MUX, bits, mask, lvt))
     _place_datapath(c, datapath, plan, mask)
     _place_cells(c, plan, parts, placed)
     _fill_gaps(c, datapath, plan)

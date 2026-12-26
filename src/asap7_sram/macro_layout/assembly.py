@@ -187,7 +187,7 @@ def build(layout: kdb.Layout, bitcell: type[Bitcell], words: int, bits: int, tim
         raise ValueError(f"{bits} bits in {count} arrays cannot share mask bits by {mask}")
     rows, cols = words // MUX // number, MUX * each
     timing = timing or default_timing(rows, cols)
-    name = macro_name(words, bits, mask)
+    name = macro_name(words, bits, mask, lvt)
     if number > 1:
         if number not in (2, 4) or count > 2:
             raise ValueError(f"there is no floorplan for {number} banks of {count} arrays")

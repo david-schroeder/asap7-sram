@@ -95,7 +95,8 @@ def _build_macro(layout, args) -> macro_layout.MacroLayout | assembly.Assembly:
     else:
         words, bits, split = args.words, args.bits, assembly.split(args.words, args.bits)
     number, count = split
-    folder = config.BUILD / "openroad" / views.name(words, bits, args.mask)  # so that several can be built at once
+    # a folder for each macro, so that several can be built at once
+    folder = config.BUILD / "openroad" / views.name(words, bits, args.mask, not args.rvt)
     return assembly.build(layout, BITCELLS[args.cell], words, bits, folder=folder, lvt=not args.rvt, count=count,
                           number=number, mask=args.mask)
 

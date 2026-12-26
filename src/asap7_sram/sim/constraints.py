@@ -14,7 +14,7 @@ drive. What is watched
     selected in turn
   * COLUMN, the bits that pick the column, which change together as well: the read mux of all columns. It follows the
     address and not clk, so its edges may move. What counts is the time from there to the wordline, see `column`, and
-    that is the wordline of the last row, which opens first
+    that is the wordline of the last row, which opens first. If clk opens the read mux, its edges may not move
   * ce_in: the latch ACT and what it does together with SET, which comes before it: a line of the first decoder, XA0,
     and the precharge. The rest of the access only follows these. SET itself may fall at any time when ACT is there.
     With banks that depends on ce, and so does how soon ACT falls after DONE if clk is still high then. Both times are
@@ -141,8 +141,8 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
 
     def same(node: str, i: int) -> bool:
         want, got = events(node, 2 - i % 2), events(node, i)
-        if not want:
-            a, b = w.index(first + i * cycle - SETTLE), w.index(first + (i + 1) * cycle - SETTLE)
+        if not want:  # it stays quiet, from one edge to the next. Shortly before the first it may still settle
+            a, b = w.index(first + i * cycle), w.index(first + (i + 1) * cycle)
             piece = w.v[node][a:b]
             return not got and max(piece) - piece[0] < cycles.THRESHOLD > piece[0] - min(piece)
         fixed = len(want) - (node in f.back)
@@ -161,10 +161,11 @@ def _run(f: Front, setup: dict[str, float] | None, offsets: dict[str, list[float
         """Whether a read gets all of the signal of its column, and none of another. The read mux has to be open before
         the wordline, and until SENSE closes it. As in cycles.judge, no other mux may be on together with it."""
         picked = (len(f.mux) - 1) * (1 - i % 2)
-        for pair in zip(f.wordline, f.mux[picked]):
-            want, got = closes(*pair, 2 - i % 2), closes(*pair, i)
-            if want is None or got is None or abs(want - got) > EARLY:
-                return False
+        want, got = ([closes(*pair, k) for pair in zip(f.wordline, f.mux[picked])] for k in (2 - i % 2, i))
+        if None in want:  # it is never open that early, because clk opens it
+            return all(same(yb, i) for line in f.mux for yb in line)
+        if None in got or any(abs(a - b) > EARLY for a, b in zip(want, got)):
+            return False
         edge = first + i * cycle
         return all(vdd - min(w.v[yb][w.index(a):w.index(b) + 1]) < cycles.THRESHOLD
                    for k, line in enumerate(f.mux) if k != picked for yb in line
