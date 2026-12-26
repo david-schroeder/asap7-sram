@@ -23,9 +23,10 @@ AT = CONSTRAINT_SLEWS.index(80.0)
 @pytest.fixture(scope="module", params=sorted(p.stem for p in characterized.FOLDER.glob("*.json")))
 def macro(request):
     """As `asram macro` builds it, by its name."""
-    words, bits, _, mask = re.fullmatch(r"asram_(\d+)x(\d+)(_m(\d+))?", request.param).groups()
+    words, bits, _, mask, rvt = re.fullmatch(r"asram_(\d+)x(\d+)(_m(\d+))?(_rvt)?", request.param).groups()
     ly = geom.new_layout()
-    args = cli.parser().parse_args(["macro", "--words", words, "--bits", bits, *(["--mask", mask] if mask else [])])
+    args = cli.parser().parse_args(["macro", "--words", words, "--bits", bits, *(["--mask", mask] if mask else []),
+                                    *(["--rvt"] if rvt else [])])
     built = cli._build_macro(ly, args)
     assert built.cell.name == request.param
     return ly, built
@@ -127,7 +128,7 @@ def test_margins_and_slow_wires_are_as_described(macro, results):
         assert table == pytest.approx(direct, abs=3), corner  # the table is a sum of two changes
         nominal, slow = r["checks"]["slow wires"]
         assert slow > characterized.DELAY * nominal, corner
-        assert slow / nominal == pytest.approx(1.14, abs=0.015), corner
+        assert slow / nominal == pytest.approx(1.145, abs=0.015), corner
         assert characterized.CONSTRAINT >= characterize.SPARE
         order = dict(r["checks"]["order of the control lines"])
         # In the extracted layout the precharge starts up to 4 ps before the write mux is off at FF. The cell has been

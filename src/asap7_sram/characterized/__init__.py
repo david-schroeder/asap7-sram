@@ -38,14 +38,14 @@ JOBS = 3  # simulations at a time, so that the machine stays usable
 # that of simulating only some of the bits: with all 14 bits of an array with 64 rows an access takes 0.8 % longer than
 # with one of them and the others as loads. They do not cover
 #   * the slowest wires, with every value in pex/process.py at its high setting at once. Several of these settings are
-#     assumptions of this project. An access then takes 13 % (SS) to 15 % (FF) longer. "checks" in each file has this.
+#     assumptions of this project. An access then takes 13 % (SS) to 16 % (FF) longer. "checks" in each file has this.
 #   * the drop on the supply wires
 #   * mismatch besides path.OFFSET
 # CONSTRAINT covers the interpolation between CONSTRAINT_SLEWS and, in 64 x 8, the slowest wires at the same time. For
 # slews of 20 and 40 ps the interpolated times there are up to 1.9 ps too short, for 160 ps up to 5.8 ps. The slowest
-# wires make setup and hold up to 8.7 ps longer. In large macros CONSTRAINT does not cover them for the hold time of
-# wd_in, where clk has much longer wires than the input: 14.5 ps in 256 x 57 at SS, with the control logic before this
-# one. Nor does it cover supply drop and mismatch.
+# wires make setup and hold up to 8.7 ps longer, and in 256 x 23 up to 10.2 ps. In larger macros CONSTRAINT may not
+# cover them for the hold time of wd_in, where clk has much longer wires than the input: with the control logic before
+# this one that was 14.5 ps in 256 x 57 at SS. Nor does it cover supply drop and mismatch.
 DELAY = 1.05  # times the delay and slew of the outputs
 PERIOD = 1.05  # times the shortest cycle and the shortest time that clk is high or low
 CONSTRAINT = 12.0  # ps on every setup and hold time
