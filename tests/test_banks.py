@@ -14,7 +14,7 @@ from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import assembly, openroad
 from asap7_sram.pex.wires import LENGTHS_64, LENGTHS_128
 from asap7_sram.sim import banks as sim
-from asap7_sram.sim.access import Op
+from asap7_sram.sim.cycles import Op
 from asap7_sram.verify import drc, lvs
 
 CELL = BITCELLS["111"]

@@ -46,13 +46,17 @@ WIDTH, HEIGHT = 5724, 10608
 DX, DY = 270, 1680  # of the data path; keeps its M4 on the tracks
 
 
+MASKED = replace(TIMING, setup=TIMING.setup | {"w_mask_in": 0.051}, hold=TIMING.hold | {"w_mask_in": 0.012})
+
+
 def description(**changes):
     names = Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, (), TIMING, POWER, mask=changes.get("mask")).pin_names()
     pins = [Pin(n, ((0, 48 * (4 * i + 1), 84, 48 * (4 * i + 1) + 24),)) for i, n in enumerate(names[:-2])]
     for net, y in (("VDD", 624), ("VSS", 96)):
         ys = [DY + 864 * bit + y for bit in range(8)]
         pins.append(Pin(net, tuple((168, y, WIDTH - 24, y + 120) for y in ys)))
-    return replace(Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, tuple(pins), TIMING, POWER,
+    times = MASKED if "mask" in changes else TIMING
+    return replace(Macro("made_up_64x8", 64, 8, WIDTH, HEIGHT, tuple(pins), times, POWER,
                          made_up="all pins, supply straps, timing and power"), **changes)
 
 
@@ -126,8 +130,16 @@ def timing(**changes):
     (timing(slews=(0.05, 0.01, 0.2)), "slews must be"),
     (timing(setup={"we_in": 0.03}), "setup must be given for"),
     (timing(hold={**TIMING.hold, "we_in": float("nan")}), "hold of we_in has values"),
+    (timing(setup={**TIMING.setup, "addr_in[1:0]": 0.05}), r"hold must be given for .*addr_in\[1:0\], addr_in"),
+    (timing(**{kind: {**getattr(TIMING, kind), "addr_in[5:0]": 0.05} for kind in ("setup", "hold")}),
+     "addr_in has no bits besides the lowest 6"),
+    (timing(setup={**TIMING.setup, "addr_in[2:1]": 0.05}), "setup must be given for"),
     (timing(min_period=0), "min_period is 0"),
+    (timing(constraint_slews=(0.01, 0.3)), "setup of wd_in must be a table of 2 x 2"),
+    (timing(min_low=-0.1), "min_low is -0.1"),
     (lambda m: replace(m, power=replace(POWER, leakage=-1)), "leakage is -1"),
+    (lambda m: replace(m, power=replace(POWER, cycle_energy={"read": 1})), "cycle_energy must be given for read"),
+    (lambda m: replace(m, power=replace(POWER, input_cap=dict.fromkeys(TIMING.setup, 0.0))), "input_cap of we_in is 0"),
 ])
 def test_wrong_descriptions_are_rejected(change, message):
     check(description())
@@ -458,10 +470,106 @@ def test_opensta_reads_back_the_numbers(files, tmp_path, i, j):
     assert re.search(r"\b0\.25000\b", out.split("PATH ")[-1]), out
 
 
+# A macro whose numbers are known, with what only that has: energy for each kind of cycle, values for each input,
+# limits for clk, own slews for setup and hold, and one Liberty file for each corner
+KNOWN = replace(TIMING, constraint_slews=(0.02, 0.3), min_high=0.061, min_low=0.072,
+                setup=TIMING.setup | {"wd_in": ((0.041, 0.042), (0.043, 0.044)), "addr_in[1:0]": 0.055},
+                hold=TIMING.hold | {"addr_in[1:0]": 0.013})
+ENERGY = {"read": 0.7, "write": 0.8, "idle": 0.1}
+KNOWN_POWER = replace(POWER, cycle_energy=ENERGY,
+                      input_energy={"we_in": 0.01, "ce_in": 0.02, "addr_in": 0.03, "addr_in[1:0]": 0.05,
+                                    "wd_in": 0.04},
+                      input_cap={"we_in": 0.0011, "ce_in": 0.0012, "addr_in": 0.0013, "wd_in": 0.0014})
+CORNERS = (("SS", 0.63, 100.0), ("TT", 0.7, 25.0))
+KNOWN_STA = """
+read_liberty {lib}
+read_verilog top.v
+link_design top
+create_clock -name clk -period 1 [get_ports clk]
+set_clock_transition 0.3 [get_clocks clk]
+set_input_transition 0.02 [get_ports {{a* we ce d*}}]
+set_input_delay 0 -clock clk [get_ports {{a* we ce d*}}]
+report_checks -from d[5] -path_delay max -digits 5
+foreach bit {{0 1 2 5}} {{ foreach delay {{max min}} {{
+  puts "PATH a[$bit] $delay"
+  report_checks -from a[$bit] -path_delay $delay -digits 5
+}} }}
+puts "PATHS END"
+foreach fall {{0.1 0.9}} {{
+  create_clock -name clk -period 1 -waveform "0 $fall" [get_ports clk]
+  report_check_types -min_pulse_width -digits 5 -verbose
+}}
+foreach pin {{we_in ce_in addr_in[1] addr_in[2] wd_in[1]}} {{
+  puts "CAP $pin [get_property [get_lib_pins */made_up_64x8/$pin] capacitance]"
+}}
+set_power_activity -input -activity 0 -duty 0
+foreach {{kind we ce}} {{read 0 1 write 1 1 idle 1 0}} {{
+  set_power_activity -input_ports we -activity 0 -duty $we
+  set_power_activity -input_ports ce -activity 0 -duty $ce
+  puts "POWER $kind"
+  report_power -instances ram -digits 6
+}}
+foreach bit {{1 2}} {{
+  set_power_activity -input_ports a[$bit] -activity 1 -duty 0.5
+  puts "POWER idle a[$bit]"
+  report_power -instances ram -digits 6
+  set_power_activity -input_ports a[$bit] -activity 0 -duty 0
+}}
+"""
+
+
+@pytest.fixture(scope="module")
+def known(demo, tmp_path_factory):
+    m, ly, cell = demo
+    macros = [replace(m, made_up=None, timing=KNOWN, power=KNOWN_POWER, process=p, voltage=v, temperature=t)
+              for p, v, t in CORNERS]
+    return write(macros, ly, cell, tmp_path_factory.mktemp("known"))
+
+
+def test_every_corner_gets_a_file(known):
+    libraries = [f"made_up_64x8_{corner}_sim.lib" for corner in ("SS_0P63V_100C", "TT_0P7V_25C")]
+    assert {p.name for p in known} == {*libraries, "made_up_64x8.lef", "made_up_64x8.v", "made_up_64x8_blackbox.sv"}
+    for path in known:
+        assert "Made up" not in path.read_text() and "NOT A REAL" not in path.read_text()
+        if path.name in libraries:
+            assert f"library({path.name.removesuffix('_sim.lib')})" in path.read_text()
+
+
+@needs("sta")
+def test_opensta_reads_back_what_only_known_macros_have(known, tmp_path):
+    (tmp_path / "top.v").write_text(TOP)
+    (tmp_path / "x.tcl").write_text(KNOWN_STA.format(lib=known[2]))
+    code, out = run("sta", "-no_splash", "-exit", "x.tcl", cwd=tmp_path)
+    assert code == 0 and not re.search(r"Error|Warning", out), out
+    assert float(re.search(r"(-[\d.]+)\s.*library setup time", out)[1]) == pytest.approx(-0.043, abs=2e-5)
+    paths = out.split("PATHS END")[0].split("PATH ")[1:]
+    assert len(paths) == 8
+    for path in paths:  # each bit has its own values, or those of the rest of the bus
+        bit, kind = re.match(r"a\[(\d)\] (max|min)", path).groups()
+        name = "addr_in[1:0]" if int(bit) < 2 else "addr_in"
+        kind, sign = ("setup", -1) if kind == "max" else ("hold", 1)
+        found = float(re.search(rf"(-?[\d.]+)\s.*library {kind} time", path)[1])
+        assert found == pytest.approx(sign * getattr(KNOWN, kind)[name], abs=2e-5), path
+    for level, ns in (("high", KNOWN.min_high), ("low", KNOWN.min_low)):
+        assert float(re.search(rf"([\d.]+)\s+required pulse width \({level}\)", out)[1]) == ns
+    for pin, pF in KNOWN_POWER.input_cap.items():
+        assert float(re.search(rf"CAP {pin}\S* (\S+)", out)[1]) == pytest.approx(pF, rel=1e-3), out
+    def internal(report: str) -> float:
+        return float(re.search(r"^\s*(\d\S+)\s.*\bram$", report, re.M)[1])  # W, at 1 GHz
+
+    *cycles, column, row = out.split("POWER ")[1:]
+    for kind, report in zip(ENERGY, cycles, strict=True):
+        assert report.startswith(kind) and internal(report) == pytest.approx(ENERGY[kind] * 1e-3, rel=1e-3), report
+    for report, name in ((column, "addr_in[1:0]"), (row, "addr_in")):  # which changes once in every cycle
+        fJ = ENERGY["idle"] + KNOWN_POWER.input_energy[name]
+        assert internal(report) == pytest.approx(fJ * 1e-3, rel=1e-3), report
+
+
 @needs("yosys")
-def test_yosys_takes_the_macro_as_a_blackbox(files, tmp_path):
+def test_yosys_takes_the_macro_as_a_blackbox(files, known, tmp_path):
     (tmp_path / "top.v").write_text(TOP)
     for ports in (f"read_liberty -overwrite -setattr liberty_cell -lib {files['.lib']}",
+                  f"read_liberty -overwrite -setattr liberty_cell -lib {known[2]}",
                   f"read_verilog -sv {files['_blackbox.sv']}"):
         script = f"{ports}; read_verilog top.v; hierarchy -check -top top; synth -top top; stat"
         code, out = run("yosys", "-p", script, cwd=tmp_path)
@@ -565,9 +673,12 @@ def test_views_with_a_mask(tmp_path):
     script = "read_liberty -lib ram.lib; select -assert-count 1 =made_up_64x8/i:w_mask_in =made_up_64x8/s:2 %i"
     code, out = run("yosys", "-p", script, cwd=tmp_path)
     assert code == 0, out[-2000:]
-    mask, data = (liberty.text(m).split(f"bus({n})")[1].split("bus(")[0] for n in ("w_mask_in", "wd_in"))
+    mask = liberty.text(m).split("bus(w_mask_in)")[1].split("bus(")[0]
     assert "made_up_64x8_MASK" in mask
-    assert re.findall(r"values.*", mask)[:4] == re.findall(r"values.*", data)[:4]
+    values = [set(re.findall(r"[\d.]+", v)) for v in re.findall(r"values \((.*)\)", mask)]
+    assert values[:4] == [{"0.051"}, {"0.051"}, {"0.012"}, {"0.012"}]
+    with pytest.raises(ValueError, match="setup must be given for wd_in, w_mask_in"):
+        check(replace(m, timing=TIMING))
 
 
 @needs_orfs

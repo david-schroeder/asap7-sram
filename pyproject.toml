@@ -20,5 +20,8 @@ asram = "asap7_sram.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"asap7_sram.characterized" = ["*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

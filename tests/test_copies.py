@@ -1,4 +1,5 @@
 """Several independent copies of a macro in one. Slow parts are shared: every kind of seam is in one of three blocks."""
+import json
 import re
 from dataclasses import replace
 
@@ -8,9 +9,10 @@ import pytest
 from conftest import needs_klayout, needs_pdk, without
 from test_views import ORFS, needs, needs_orfs, run
 
-from asap7_sram import cli, geom, tech, views
+from asap7_sram import characterized, cli, geom, macro_layout, tech, views
 from asap7_sram.cells import BITCELLS
 from asap7_sram.macro_layout import assembly, copies
+from asap7_sram.sim import characterize
 from asap7_sram.verify import drc, lvs
 from asap7_sram.views import SUPPLIES, liberty, verilog
 
@@ -232,24 +234,44 @@ def test_names_are_the_same_in_all_views(files):
             assert set(re.findall(r'related_pin : "?(\w+)"?;', group)) == {f"c{k}_clk"}
 
 
-def test_arcs_are_those_of_one_copy(files):
-    m, f = files
-    one = replace(m, name=f"{m.name}_one", copies=1)
-    alone = liberty.text(replace(one, width=m.width, pins=tuple(
-        replace(p, name=p.name.removeprefix("c0_")) for p in m.pins if p.name in SUPPLIES or p.name.startswith("c0_"))))
-    block = f[".lib"].read_text().replace(m.name, one.name)
+def alone(m, name):
+    """The first copy as a macro of its own, with the outline of the block."""
+    return replace(m, name=name, copies=1, pins=tuple(
+        replace(p, name=p.name.removeprefix("c0_")) for p in m.pins if p.name in SUPPLIES or p.name.startswith("c0_")))
 
+
+def assert_same_arcs(m, block, single):
+    """The Liberty files of a block and of a single macro."""
     def groups(text, prefix):
         parts = re.split(r"^        (?=(?:pin|bus)\()", text, flags=re.M)[1:]
         parts[-1] = parts[-1].split("        cell_leakage_power")[0]
         return [p.replace(prefix, "") for p in parts if p.split("(")[1].startswith(prefix)]
 
-    want = groups(alone, "")
-    assert len(want) == 6
-    for k in range(4):
+    want = groups(single, "")
+    assert len(want) == len(m.signals)
+    for k in range(m.copies):
         assert groups(block, f"c{k}_") == want
-    leak = [float(re.search(r"cell_leakage_power : (\S+);", t.split("cell(")[1])[1]) for t in (alone, block)]
-    assert leak[1] == pytest.approx(4 * leak[0])
+    leak = [float(re.search(r"cell_leakage_power : (\S+);", t.split("cell(")[1])[1]) for t in (single, block)]
+    assert leak[1] == pytest.approx(m.copies * leak[0])
+
+
+def test_arcs_are_those_of_one_copy(files):
+    m, f = files
+    assert_same_arcs(m, f[".lib"].read_text().replace(m.name, "one"), liberty.text(alone(m, "one")))
+
+
+def test_simulated_numbers_are_those_of_one_copy(blocks, tmp_path):
+    """The numbers of 64 x 8, where some address bits have times of their own, on smaller copies."""
+    ly, b = blocks("line")
+    results = json.loads((characterized.FOLDER / "asram_64x8.json").read_text())["corners"]
+    corners = [copies.describe(b, characterized.describe(macro_layout.description(b.one), c, results[c.process]))
+               for c in characterize.CORNERS]
+    files = {p.name: p.read_text() for p in views.write(corners, ly, b.cell, tmp_path)}
+    assert not any("MADE_UP" in name for name in files)
+    for m in corners:
+        block = files[f"{m.name}_{m.corner}_sim.lib"]
+        assert "pin(c3_addr_in[1:0])" in block and 'when : "(c3_ce_in & !c3_we_in)";' in block
+        assert_same_arcs(m, block.replace(m.name, "one"), liberty.text(alone(m, "one")))
 
 
 @needs("sta")
@@ -288,10 +310,8 @@ def test_yosys_takes_the_block_as_a_blackbox(files, tmp_path):
 def test_model_is_independent_memories(files, tmp_path):
     """Every copy with a clock and random inputs of its own, against a model of a single macro each."""
     m, f = files
-    one = replace(m, name="single", copies=1, pins=tuple(
-        replace(p, name=p.name.removeprefix("c0_")) for p in m.pins if p.name in SUPPLIES or p.name.startswith("c0_")))
     (tmp_path / "block.v").write_text(f[".v"].read_text())
-    (tmp_path / "single.v").write_text(verilog.model(one))
+    (tmp_path / "single.v").write_text(verilog.model(alone(m, "single")))
     signals = {"clk": 1, "ce_in": 1, "we_in": 1, "addr_in": 4, "wd_in": 2}
     names = [(k, n) for k in range(4) for n in signals]
     (tmp_path / "bench.v").write_text("module bench;\n" + "".join(
