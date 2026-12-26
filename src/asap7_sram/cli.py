@@ -102,8 +102,8 @@ def cmd_macro(args) -> int:
             sys.exit(f"asram: {error}")
     number, count = split
     shape = args.arrange
-    several = args.copies or (shape[0] * shape[1] if shape else 0)
-    if several:
+    several = shape[0] * shape[1] if args.copies is None and shape else args.copies
+    if several is not None:
         try:
             copies.check(several, shape)
         except ValueError as error:

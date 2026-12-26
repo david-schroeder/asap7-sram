@@ -180,8 +180,8 @@ def test_impossible_blocks_are_rejected(blocks, count, shape, message):
 
 
 @pytest.mark.parametrize("arguments,message", [
-    (["--copies", "17"], "2 to 16 copies"), (["--copies", "4", "--arrange", "3x1"], "no arrangement"),
-    (["--arrange", "2"], "like 2x2")])
+    (["--copies", "17"], "2 to 16 copies"), (["--copies", "0"], "2 to 16 copies"),
+    (["--copies", "4", "--arrange", "3x1"], "no arrangement"), (["--arrange", "2"], "like 2x2")])
 def test_clear_error_on_the_command_line(arguments, message, capsys):
     with pytest.raises(SystemExit) as error:
         cli.main(["macro", "--words", "16", "--bits", "2", *arguments])
