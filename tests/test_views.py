@@ -621,11 +621,14 @@ def compare(tmp_path, ours, theirs, names, init="", mask=("", "")):
     return differ
 
 
-def fakeram(name="fakeram7_64x8", fix=True, mask=False):
-    """ORFS's own model, cut down to our size. With fix=True a write replaces the word. With a mask it is what
-    FakeRAM's generator makes: ORFS has only taken the mask out."""
+def fakeram(name="fakeram7_64x8", fix=True, mask=False, keeps=True):
+    """ORFS's own model, cut down to our size. With fix=True a write replaces the word, and with `keeps` the output
+    stays as it is without ce_in. With a mask it is what FakeRAM's generator makes: ORFS has only taken the mask out."""
     text = (ORFS / "verilog" / "fakeram7_64x21.v").read_text().replace("fakeram7_64x21", name)
     text = text.replace("BITS = 21", "BITS = 8").replace("(posedge clk *> rd_out)", "(clk *> rd_out)")
+    if keeps:
+        assert text.count("rd_out <= 'x;") == 1
+        text = text.replace("rd_out <= 'x;", "rd_out <= rd_out;")
     if fix:
         assert text.count("(wd_in) | (mem[addr_in])") == 1
         text = text.replace("(wd_in) | (mem[addr_in])",
@@ -648,6 +651,8 @@ def test_model_behaves_like_fakeram(tmp_path):
     # the comparison notices a wrong model
     wrong = ours.replace("mem[addr_in] <= wd_in", "mem[addr_in] <= wd_in ^ 8'h01")
     assert wrong != ours and compare(tmp_path, wrong, fakeram(), NAMES) > 100
+    # as shipped, the output of FakeRAM is unknown in the cycles without ce_in, one of eight
+    assert 2000 < compare(tmp_path, ours, fakeram(keeps=False), NAMES) < 3000
 
 
 @needs_orfs
@@ -702,8 +707,8 @@ module bench;
   initial begin
     tick; d = 8'h0F; tick; $display("WRITE %h", q);
     we = 0; tick; $display("READ %h", q);
-    ce = 0; we = 1; d = 0; tick; $display("IDLE %h", q);
-    ce = 1; we = 0; tick; $display("KEPT %h", q);
+    ce = 0; we = 1; d = 0; tick; a = 9; tick; $display("IDLE %h", q);
+    ce = 1; we = 0; a = 5; tick; $display("KEPT %h", q);
     ce = 1'bx; tick; ce = 1; tick; $display("LOST %h", q);
   end
 endmodule
@@ -718,7 +723,7 @@ def test_model_step_by_step(tmp_path, old, after_write):
     assert run("iverilog", "-g2012", "-o", "sim", "bench.v", "ram.v", cwd=tmp_path)[0] == 0
     _, out = run("vvp", "sim", cwd=tmp_path)
     seen = dict(re.findall(r"^([A-Z]+) (\w+)$", out, re.M))
-    assert seen == {"WRITE": after_write, "READ": "0f", "IDLE": "xx", "KEPT": "0f", "LOST": "xx"}
+    assert seen == {"WRITE": after_write, "READ": "0f", "IDLE": "0f", "KEPT": "0f", "LOST": "xx"}
 
 
 @needs("verilator")
