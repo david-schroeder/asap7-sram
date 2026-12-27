@@ -9,6 +9,11 @@ at TT and 0.7 V. The timing and power in its views come from simulations of the 
 256 × 23. Other sizes need `asram characterize` first, until then their views are marked as made up. Nothing has been
 measured on silicon, and the PDK is a predictive one that nobody can manufacture.
 
+**Known fault:** do not use macros with banks yet. These are all with 1024 or 2048 words, and those with 512 words and
+up to 36 bits. When a bank that last showed a 1 is picked again after another bank, a stored 1 can be read as 0, because
+a gate at its output takes about 40 % of the signal. In simulations of two banks this happens at SS and 0.63 V with the
+slowest wires, while TT and FF are right. Macros without banks do not have this gate. A repair is being tested.
+
 | | |
 |---|---|
 | Bitcell | 6T, 1-1-1 fins, 108 × 216 nm (0.0233 µm²), drawn through M2 |
